@@ -220,11 +220,31 @@ class SubprocessEncodingBoundaryTests(unittest.TestCase):
                 self.assertEqual(normal["before"], ["before"] if context else [])
                 self.assertEqual(normal["after"], ["after"] if context else [])
                 self.assertEqual(hits["utf16.txt", 2]["preview"], "needle unicode")
+                self.assertEqual(hits["utf16.txt", 2]["before"], ["first"] if context else [])
+                self.assertEqual(hits["utf16.txt", 2]["after"], ["last"] if context else [])
                 self.assertEqual(hits["legacy.txt", 2]["preview"], "needle ascii")
                 self.assertEqual(hits["legacy.txt", 3]["preview"], "[non-UTF-8 match; preview omitted]")
-                self.assertEqual(hits["legacy.txt", 2]["before"], [])
-                self.assertEqual(hits["legacy.txt", 2]["after"], [])
+                self.assertEqual(hits["legacy.txt", 2]["before"],
+                                 ["[non-UTF-8 context; preview omitted]"] if context else [])
+                self.assertEqual(hits["legacy.txt", 2]["after"],
+                                 ["[non-UTF-8 match; preview omitted]"] if context else [])
                 self.assertEqual(json.loads(json_response_payload(result)), result)
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep not installed")
+    def test_rg_keeps_trailing_context_after_result_limit(self):
+        (self.root / "stream.txt").write_bytes(b"before\r\nneedle 1\r\nneedle 2\r\nafter\r\nneedle 3\r\n")
+        result = self.runtime.call_tool("search_text", {
+            "path": "stream.txt", "query": "needle", "context_lines": 2, "max_results": 1,
+        })
+        self.assertFalse(result["isError"], result)
+        data = result["structuredContent"]
+        self.assertEqual(data["engine"], "rg")
+        self.assertEqual(data["total_matches"], 2)
+        self.assertFalse(data["total_matches_exact"])
+        self.assertTrue(data["truncated"])
+        self.assertEqual(len(data["matches"]), 1)
+        self.assertEqual(data["matches"][0]["before"], ["before"])
+        self.assertEqual(data["matches"][0]["after"], ["needle 2", "after"])
 
 
 if __name__ == "__main__":

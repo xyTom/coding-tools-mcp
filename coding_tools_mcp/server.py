@@ -26,7 +26,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -3012,6 +3012,8 @@ class Runtime:
         if not rg:
             return None
         args = [rg, "--json", "--line-number", "--color=never"]
+        if context_lines:
+            args.extend(["--context", str(context_lines)])
         if not case_sensitive:
             args.append("--ignore-case")
         if not regex:
@@ -3051,7 +3053,9 @@ class Runtime:
         matches: list[dict[str, Any]] = []
         total = 0
         truncated = False
-        file_cache: dict[str, list[str]] = {}
+        current_path: str | None = None
+        previous: deque[tuple[int, str]] = deque(maxlen=context_lines)
+        pending: deque[tuple[int, list[str]]] = deque()
         assert process.stdout is not None
         try:
             for raw in process.stdout:
@@ -3059,7 +3063,11 @@ class Runtime:
                     event = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
-                if event.get("type") != "match":
+                kind = event.get("type")
+                if kind == "end" and truncated:
+                    process.terminate()
+                    break
+                if kind not in {"match", "context"}:
                     continue
                 data = event.get("data") if isinstance(event.get("data"), dict) else {}
                 path_text = data.get("path", {}).get("text") if isinstance(data.get("path"), dict) else None
@@ -3067,33 +3075,37 @@ class Runtime:
                 line_text = data.get("lines", {}).get("text") if isinstance(data.get("lines"), dict) else None
                 if not isinstance(path_text, str) or not isinstance(line_number, int):
                     continue
-                total += 1
-                if len(matches) >= max_results:
-                    truncated = True
+                if path_text != current_path:
+                    current_path = path_text
+                    previous.clear()
+                    pending.clear()
+                # A match can itself be another match's context.
+                if not isinstance(line_text, str):
+                    line_text = ("[non-UTF-8 match; preview omitted]" if kind == "match"
+                                 else "[non-UTF-8 context; preview omitted]")
+                line = line_text.replace("\r\n", "\n").replace("\r", "").rstrip("\n")
+                while pending and line_number - pending[0][0] > context_lines:
+                    pending.popleft()
+                for _, after in pending:
+                    after.append(line)
+                if kind == "match" and not truncated:
+                    total += 1
+                    if len(matches) >= max_results:
+                        truncated = True
+                    else:
+                        rel = normalize_rel_display((self.workspace.root / path_text).resolve(), self.workspace.root)
+                        submatches = data.get("submatches") if isinstance(data.get("submatches"), list) else []
+                        first = submatches[0] if submatches and isinstance(submatches[0], dict) else {}
+                        column = int(first.get("start", 0)) + 1
+                        before = [value for number, value in previous if line_number - number <= context_lines]
+                        after = []
+                        matches.append(search_match_item(rel, line_number, column, line, before, after, max_preview_bytes))
+                        if context_lines:
+                            pending.append((line_number, after))
+                if truncated and (not pending or line_number >= pending[-1][0] + context_lines):
                     process.terminate()
                     break
-                rel = normalize_rel_display((self.workspace.root / path_text).resolve(), self.workspace.root)
-                submatches = data.get("submatches") if isinstance(data.get("submatches"), list) else []
-                first_submatch = submatches[0] if submatches and isinstance(submatches[0], dict) else {}
-                column = int(first_submatch.get("start", 0)) + 1
-                # rg reports a base64 "bytes" field instead of "text" for non-UTF-8 lines.
-                if not isinstance(line_text, str):
-                    line_text = "[non-UTF-8 match; preview omitted]"
-                sanitized = line_text.replace("\r\n", "\n").replace("\r", "").rstrip("\n")
-                lines: list[str] = []
-                if context_lines > 0:
-                    lines = file_cache.get(rel, [])
-                    if rel not in file_cache:
-                        try:
-                            lines = (self.workspace.root / rel).read_text(encoding="utf-8").splitlines()
-                        except (OSError, UnicodeDecodeError):
-                            # rg can still return a usable match (e.g. a BOM-marked UTF-16 file).
-                            lines = []
-                        file_cache[rel] = lines
-                index = line_number - 1
-                before = lines[max(0, index - context_lines) : index] if lines else []
-                after = lines[index + 1 : index + 1 + context_lines] if lines else []
-                matches.append(search_match_item(rel, line_number, column, sanitized, before, after, max_preview_bytes))
+                previous.append((line_number, line))
         finally:
             timeout.cancel()
             try:
