@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- Ripgrep-backed `search_text` keeps matches when a file's context cannot
+  be decoded as UTF-8. Byte-only matches show an explicit placeholder
+  instead of the literal text `None`.
 - Adjacent `@@` anchors must contain meaningful text before they count as
   evidence that a patch was already applied. Punctuation-only anchors now
   leave failed hunks as errors without partially writing other files.

@@ -3064,7 +3064,7 @@ class Runtime:
                 data = event.get("data") if isinstance(event.get("data"), dict) else {}
                 path_text = data.get("path", {}).get("text") if isinstance(data.get("path"), dict) else None
                 line_number = data.get("line_number")
-                line_text = data.get("lines", {}).get("text") if isinstance(data.get("lines"), dict) else ""
+                line_text = data.get("lines", {}).get("text") if isinstance(data.get("lines"), dict) else None
                 if not isinstance(path_text, str) or not isinstance(line_number, int):
                     continue
                 total += 1
@@ -3076,14 +3076,18 @@ class Runtime:
                 submatches = data.get("submatches") if isinstance(data.get("submatches"), list) else []
                 first_submatch = submatches[0] if submatches and isinstance(submatches[0], dict) else {}
                 column = int(first_submatch.get("start", 0)) + 1
-                sanitized = str(line_text).replace("\r\n", "\n").replace("\r", "").rstrip("\n")
+                # rg reports a base64 "bytes" field instead of "text" for non-UTF-8 lines.
+                if not isinstance(line_text, str):
+                    line_text = "[non-UTF-8 match; preview omitted]"
+                sanitized = line_text.replace("\r\n", "\n").replace("\r", "").rstrip("\n")
                 lines: list[str] = []
                 if context_lines > 0:
                     lines = file_cache.get(rel, [])
                     if rel not in file_cache:
                         try:
                             lines = (self.workspace.root / rel).read_text(encoding="utf-8").splitlines()
-                        except OSError:
+                        except (OSError, UnicodeDecodeError):
+                            # rg can still return a usable match (e.g. a BOM-marked UTF-16 file).
                             lines = []
                         file_cache[rel] = lines
                 index = line_number - 1

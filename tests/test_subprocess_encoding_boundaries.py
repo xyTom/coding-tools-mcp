@@ -199,6 +199,33 @@ class SubprocessEncodingBoundaryTests(unittest.TestCase):
         self.assertEqual(result["matches"][0]["path"], name)
         self.assertIn("\u4e2d\u6587", str(result["matches"][0]))
 
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep not installed")
+    def test_rg_mixed_encodings_keep_matches_and_valid_context(self):
+        """A context read or a bytes-only match must not spoil other hits."""
+        (self.root / "normal.txt").write_bytes("before\n  needle 中文\nafter\n".encode())
+        (self.root / "utf16.txt").write_text("first\nneedle unicode\nlast\n", encoding="utf-16")
+        (self.root / "legacy.txt").write_bytes(b"caf\xe9\nneedle ascii\nneedle caf\xe9\n")
+
+        for context in (1, 0):
+            with self.subTest(context=context):
+                result = self.runtime.call_tool("search_text", {"query": "needle", "context_lines": context})
+                self.assertFalse(result["isError"], result)
+                data = result["structuredContent"]
+                self.assertEqual(data["engine"], "rg")
+                self.assertEqual(data["total_matches"], 4)
+                hits = {(m["path"], m["line"]): m for m in data["matches"]}
+                normal = hits["normal.txt", 2]
+                self.assertEqual(normal["column"], 3)
+                self.assertEqual(normal["preview"], "  needle 中文")
+                self.assertEqual(normal["before"], ["before"] if context else [])
+                self.assertEqual(normal["after"], ["after"] if context else [])
+                self.assertEqual(hits["utf16.txt", 2]["preview"], "needle unicode")
+                self.assertEqual(hits["legacy.txt", 2]["preview"], "needle ascii")
+                self.assertEqual(hits["legacy.txt", 3]["preview"], "[non-UTF-8 match; preview omitted]")
+                self.assertEqual(hits["legacy.txt", 2]["before"], [])
+                self.assertEqual(hits["legacy.txt", 2]["after"], [])
+                self.assertEqual(json.loads(json_response_payload(result)), result)
+
 
 if __name__ == "__main__":
     selected = os.environ.get("AUDIT_LOCALE")
