@@ -223,12 +223,28 @@ class SubprocessEncodingBoundaryTests(unittest.TestCase):
                 self.assertEqual(hits["utf16.txt", 2]["before"], ["first"] if context else [])
                 self.assertEqual(hits["utf16.txt", 2]["after"], ["last"] if context else [])
                 self.assertEqual(hits["legacy.txt", 2]["preview"], "needle ascii")
-                self.assertEqual(hits["legacy.txt", 3]["preview"], "[non-UTF-8 match; preview omitted]")
-                self.assertEqual(hits["legacy.txt", 2]["before"],
-                                 ["[non-UTF-8 context; preview omitted]"] if context else [])
-                self.assertEqual(hits["legacy.txt", 2]["after"],
-                                 ["[non-UTF-8 match; preview omitted]"] if context else [])
+                byte_context = "[non-UTF-8 context; preview omitted]"
+                byte_match = "[non-UTF-8 match; preview omitted]"
+                self.assertEqual(hits["legacy.txt", 3]["preview"], byte_match)
+                self.assertEqual(hits["legacy.txt", 2]["before"], [byte_context] if context else [])
+                self.assertEqual(hits["legacy.txt", 2]["after"], [byte_match] if context else [])
                 self.assertEqual(json.loads(json_response_payload(result)), result)
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep not installed")
+    def test_rg_context_stays_with_its_file_and_match_group(self):
+        """The first/last hits don't borrow lines across gaps or file boundaries."""
+        for name in ("one", "two"):
+            (self.root / name).write_bytes(f"hit {name}\n{name} after\ngap\n{name} before\nhit".encode())
+        result = self.runtime.search_text({"query": "hit", "context_lines": 1, "max_results": 4})
+        self.assertEqual(result["engine"], "rg")
+        self.assertTrue(result["total_matches_exact"])
+        self.assertFalse(result["truncated"])
+        hits = {(hit["path"], hit["line"]): hit for hit in result["matches"]}
+        for name in ("one", "two"):
+            self.assertEqual(hits[name, 1]["before"], [])
+            self.assertEqual(hits[name, 1]["after"], [f"{name} after"])
+            self.assertEqual(hits[name, 5]["before"], [f"{name} before"])
+            self.assertEqual(hits[name, 5]["after"], [])
 
     @unittest.skipUnless(shutil.which("rg"), "ripgrep not installed")
     def test_rg_keeps_trailing_context_after_result_limit(self):
