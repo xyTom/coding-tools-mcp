@@ -1413,7 +1413,7 @@ class Workspace:
             raise ToolFailure(code, "Path escapes the configured workspace.", category="security")
         return ResolvedPath(normalize_rel_display(resolved, self.root), resolved, True)
 
-    def resolve_for_write(self, raw_path: str) -> ResolvedPath:
+    def resolve_for_write(self, raw_path: str, *, check_parent: bool = False) -> ResolvedPath:
         pure = self._reject_unsafe_text(raw_path)
         if pure.name in {"", ".", ".."}:
             raise ToolFailure("INVALID_ARGUMENT", "Invalid write target.", category="validation")
@@ -1437,6 +1437,14 @@ class Workspace:
             raise ToolFailure("NOT_FOUND", f"Parent directory not found: {raw_path}", category="not_found") from exc
         if not is_relative_to(resolved_parent, self.root):
             raise ToolFailure("PATH_OUTSIDE_WORKSPACE", "Path escapes the configured workspace.", category="security")
+        # Git path filters may refer to a directory that has since become a file.
+        # Only patch validation requires the existing ancestor to be a directory.
+        if check_parent and not resolved_parent.is_dir():
+            raise ToolFailure(
+                "NOT_A_DIRECTORY",
+                f"Cannot create {raw_path}: {parent.relative_to(self.root).as_posix()} is not a directory.",
+                category="validation",
+            )
         target = resolved_parent.joinpath(*reversed([p.name for p in missing]), candidate.name)
         return ResolvedPath(normalize_rel_display(target, self.root), target, False)
 
@@ -1982,7 +1990,10 @@ class Runtime:
         return self.oauth_config is not None
 
     def resolve_existing(self, raw_path: str = ".") -> ResolvedPath:
-        return self.workspace.resolve_existing(raw_path)
+        try:
+            return self.workspace.resolve_existing(raw_path)
+        except NotADirectoryError as exc:
+            raise ToolFailure("NOT_A_DIRECTORY", f"A parent of {raw_path} is not a directory.", category="validation") from exc
 
     def resolve_for_write(self, raw_path: str) -> ResolvedPath:
         return self.workspace.resolve_for_write(raw_path)
@@ -2727,7 +2738,11 @@ class Runtime:
                     git_ignored=ignored,
                 ):
                     continue
-                entries.append(entry_for_path(child, self.workspace.root))
+                try:
+                    entries.append(entry_for_path(child, self.workspace.root))
+                except FileNotFoundError:
+                    # A build or editor removed this entry after enumeration.
+                    continue
                 if len(entries) >= max_entries:
                     truncated = True
                     return
@@ -3611,8 +3626,8 @@ class Runtime:
         """Validate one patch target and return its workspace-relative display name."""
 
         if require_existing:
-            return self.workspace.resolve_existing(raw_path).display
-        return self.workspace.resolve_for_write(raw_path).display
+            return self.resolve_existing(raw_path).display
+        return self.workspace.resolve_for_write(raw_path, check_parent=True).display
 
     def _commit_staged_files(self, staged: list[StagedFile]) -> None:
         self.patch_committer.commit(staged)
