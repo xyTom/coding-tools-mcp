@@ -26,7 +26,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -1116,6 +1116,64 @@ def search_match_item(
         item["preview_truncated"] = True
         item["preview_truncated_by"] = "chars" if line_truncated else preview_truncation.truncated_by
     return item
+
+
+def _read_rg_matches(
+    output: Iterator[str], root: Path, *, context_lines: int, max_results: int, max_preview_bytes: int
+) -> tuple[list[dict[str, Any]], bool]:
+    """Collect line hits and their context from a single ripgrep JSON stream."""
+    matches: list[dict[str, Any]] = []
+    truncated = False
+    current_path: str | None = None
+    # Each line in the window is context for the next hit. If it was a hit
+    # itself, it also receives the following lines as its trailing context.
+    window: deque[tuple[int, str, dict[str, Any] | None]] = deque(maxlen=context_lines)
+    for raw in output:
+        try:
+            event = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        kind = event.get("type")
+        if kind == "end" and truncated:
+            break
+        if kind not in {"match", "context"}:
+            continue
+        data = event.get("data", {})
+        path = data.get("path", {}).get("text")
+        number = data.get("line_number")
+        if not isinstance(path, str) or not isinstance(number, int):
+            continue
+        if path != current_path:
+            current_path = path
+            rel = normalize_rel_display((root / path).resolve(), root)
+            window.clear()
+        if window and number != window[-1][0] + 1:
+            window.clear()
+
+        # rg supplies base64 "bytes" instead of "text" for undecodable lines.
+        text = data.get("lines", {}).get("text")
+        if text is None:
+            text = f"[non-UTF-8 {kind}; preview omitted]"
+        line = text.replace("\r", "").rstrip("\n")
+        hit = None
+        if kind == "match":
+            if len(matches) == max_results:
+                truncated = True
+            else:
+                submatches = data.get("submatches")
+                column = submatches[0]["start"] + 1 if submatches else 1
+                before = [value for _, value, _ in window]
+                hit = search_match_item(rel, number, column, line, before, [], max_preview_bytes)
+                matches.append(hit)
+        if context_lines:
+            for _, _, prior in window:
+                if prior is not None:
+                    prior["after"].append(line)
+            window.append((number, line, hit))
+        # The first excess hit proves truncation, but may still be context.
+        if truncated and not any(prior is not None for _, _, prior in window):
+            break
+    return matches, truncated
 
 
 def truncation_fields(truncation: TextTruncation) -> dict[str, Any]:
@@ -3027,6 +3085,8 @@ class Runtime:
         if not rg:
             return None
         args = [rg, "--json", "--line-number", "--color=never"]
+        if context_lines:
+            args.extend(["--context", str(context_lines)])
         if not case_sensitive:
             args.append("--ignore-case")
         if not regex:
@@ -3063,48 +3123,17 @@ class Runtime:
         timeout = threading.Timer(10, stop_timed_out_search)
         timeout.daemon = True
         timeout.start()
-        matches: list[dict[str, Any]] = []
-        total = 0
-        truncated = False
-        file_cache: dict[str, list[str]] = {}
         assert process.stdout is not None
         try:
-            for raw in process.stdout:
-                try:
-                    event = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                if event.get("type") != "match":
-                    continue
-                data = event.get("data") if isinstance(event.get("data"), dict) else {}
-                path_text = data.get("path", {}).get("text") if isinstance(data.get("path"), dict) else None
-                line_number = data.get("line_number")
-                line_text = data.get("lines", {}).get("text") if isinstance(data.get("lines"), dict) else ""
-                if not isinstance(path_text, str) or not isinstance(line_number, int):
-                    continue
-                total += 1
-                if len(matches) >= max_results:
-                    truncated = True
-                    process.terminate()
-                    break
-                rel = normalize_rel_display((self.workspace.root / path_text).resolve(), self.workspace.root)
-                submatches = data.get("submatches") if isinstance(data.get("submatches"), list) else []
-                first_submatch = submatches[0] if submatches and isinstance(submatches[0], dict) else {}
-                column = int(first_submatch.get("start", 0)) + 1
-                sanitized = str(line_text).replace("\r\n", "\n").replace("\r", "").rstrip("\n")
-                lines: list[str] = []
-                if context_lines > 0:
-                    lines = file_cache.get(rel, [])
-                    if rel not in file_cache:
-                        try:
-                            lines = (self.workspace.root / rel).read_text(encoding="utf-8").splitlines()
-                        except OSError:
-                            lines = []
-                        file_cache[rel] = lines
-                index = line_number - 1
-                before = lines[max(0, index - context_lines) : index] if lines else []
-                after = lines[index + 1 : index + 1 + context_lines] if lines else []
-                matches.append(search_match_item(rel, line_number, column, sanitized, before, after, max_preview_bytes))
+            matches, truncated = _read_rg_matches(
+                process.stdout,
+                self.workspace.root,
+                context_lines=context_lines,
+                max_results=max_results,
+                max_preview_bytes=max_preview_bytes,
+            )
+            if truncated:
+                process.terminate()
         finally:
             timeout.cancel()
             try:
@@ -3123,7 +3152,7 @@ class Runtime:
         return {
             "query": query,
             "matches": matches,
-            "total_matches": total,
+            "total_matches": len(matches) + int(truncated),
             "total_matches_exact": not truncated,
             "truncated": truncated,
             "engine": "rg",

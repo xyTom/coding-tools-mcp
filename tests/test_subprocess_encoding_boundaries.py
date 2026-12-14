@@ -199,6 +199,69 @@ class SubprocessEncodingBoundaryTests(unittest.TestCase):
         self.assertEqual(result["matches"][0]["path"], name)
         self.assertIn("\u4e2d\u6587", str(result["matches"][0]))
 
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep not installed")
+    def test_rg_mixed_encodings_keep_matches_and_valid_context(self):
+        """A context read or a bytes-only match must not spoil other hits."""
+        (self.root / "normal.txt").write_bytes("before\n  needle 中文\nafter\n".encode())
+        (self.root / "utf16.txt").write_text("first\nneedle unicode\nlast\n", encoding="utf-16")
+        (self.root / "legacy.txt").write_bytes(b"caf\xe9\nneedle ascii\nneedle caf\xe9\n")
+
+        for context in (1, 0):
+            with self.subTest(context=context):
+                result = self.runtime.call_tool("search_text", {"query": "needle", "context_lines": context})
+                self.assertFalse(result["isError"], result)
+                data = result["structuredContent"]
+                self.assertEqual(data["engine"], "rg")
+                self.assertEqual(data["total_matches"], 4)
+                hits = {(m["path"], m["line"]): m for m in data["matches"]}
+                normal = hits["normal.txt", 2]
+                self.assertEqual(normal["column"], 3)
+                self.assertEqual(normal["preview"], "  needle 中文")
+                self.assertEqual(normal["before"], ["before"] if context else [])
+                self.assertEqual(normal["after"], ["after"] if context else [])
+                self.assertEqual(hits["utf16.txt", 2]["preview"], "needle unicode")
+                self.assertEqual(hits["utf16.txt", 2]["before"], ["first"] if context else [])
+                self.assertEqual(hits["utf16.txt", 2]["after"], ["last"] if context else [])
+                self.assertEqual(hits["legacy.txt", 2]["preview"], "needle ascii")
+                byte_context = "[non-UTF-8 context; preview omitted]"
+                byte_match = "[non-UTF-8 match; preview omitted]"
+                self.assertEqual(hits["legacy.txt", 3]["preview"], byte_match)
+                self.assertEqual(hits["legacy.txt", 2]["before"], [byte_context] if context else [])
+                self.assertEqual(hits["legacy.txt", 2]["after"], [byte_match] if context else [])
+                self.assertEqual(json.loads(json_response_payload(result)), result)
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep not installed")
+    def test_rg_context_stays_with_its_file_and_match_group(self):
+        """The first/last hits don't borrow lines across gaps or file boundaries."""
+        for name in ("one", "two"):
+            (self.root / name).write_bytes(f"hit {name}\n{name} after\ngap\n{name} before\nhit".encode())
+        result = self.runtime.search_text({"query": "hit", "context_lines": 1, "max_results": 4})
+        self.assertEqual(result["engine"], "rg")
+        self.assertTrue(result["total_matches_exact"])
+        self.assertFalse(result["truncated"])
+        hits = {(hit["path"], hit["line"]): hit for hit in result["matches"]}
+        for name in ("one", "two"):
+            self.assertEqual(hits[name, 1]["before"], [])
+            self.assertEqual(hits[name, 1]["after"], [f"{name} after"])
+            self.assertEqual(hits[name, 5]["before"], [f"{name} before"])
+            self.assertEqual(hits[name, 5]["after"], [])
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep not installed")
+    def test_rg_keeps_trailing_context_after_result_limit(self):
+        (self.root / "stream.txt").write_bytes(b"before\r\nneedle 1\r\nneedle 2\r\nafter\r\nneedle 3\r\n")
+        result = self.runtime.call_tool("search_text", {
+            "path": "stream.txt", "query": "needle", "context_lines": 2, "max_results": 1,
+        })
+        self.assertFalse(result["isError"], result)
+        data = result["structuredContent"]
+        self.assertEqual(data["engine"], "rg")
+        self.assertEqual(data["total_matches"], 2)
+        self.assertFalse(data["total_matches_exact"])
+        self.assertTrue(data["truncated"])
+        self.assertEqual(len(data["matches"]), 1)
+        self.assertEqual(data["matches"][0]["before"], ["before"])
+        self.assertEqual(data["matches"][0]["after"], ["needle 2", "after"])
+
 
 if __name__ == "__main__":
     selected = os.environ.get("AUDIT_LOCALE")

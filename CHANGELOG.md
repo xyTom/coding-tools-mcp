@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- Ripgrep-backed `search_text` gets matches and surrounding lines from the
+  same search, including context in BOM-marked UTF-16 files. Byte-only lines
+  show an explicit placeholder when no text preview is available.
 - Adjacent `@@` anchors must contain meaningful text before they count as
   evidence that a patch was already applied. Punctuation-only anchors now
   leave failed hunks as errors without partially writing other files.
