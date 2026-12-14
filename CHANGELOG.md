@@ -13,6 +13,9 @@
 - Model-visible text escapes non-UTF-8 filesystem characters instead of
   raising an internal error. Structured paths retain the original characters
   for lossless filesystem and JSON round trips.
+- Both write tools reject a file used as a parent directory before staging,
+  including in dry runs. Reads below a regular file now report a path error.
+- `list_dir` keeps other entries when a file disappears during enumeration.
 
 - Repeated tool failures now add a nonblocking, model-visible warning instead
   of refusing the third call. External changes and other clients can recover
