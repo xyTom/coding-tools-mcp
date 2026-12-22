@@ -63,6 +63,13 @@ class WorkspaceReadTests(unittest.TestCase):
         self.assertIn("raise max_bytes", self.text)
         self.assertNotIn("start_line=2", self.text)
 
+    def test_read_does_not_suggest_exceeding_the_protocol_maximum(self):
+        self.put("wide", "x" * (1_048_576 + 1))
+        data = self.call("read_file", path="wide", max_bytes=1_048_576)
+        self.assertTrue(data["first_line_exceeds_limit"])
+        self.assertNotIn("raise max_bytes", self.text)
+        self.assertIn("maximum", self.text)
+
     def test_directory_error_is_not_a_clean_empty_listing(self):
         self.put("keep")
         self.put("nested/hidden")
@@ -144,6 +151,31 @@ class WorkspaceReadTests(unittest.TestCase):
                 self.assertEqual(data.get("engine", "python"), engine)
                 self.assertEqual(data["matches"][0]["column"], 5)
 
+    def test_search_reports_byte_columns_and_preserves_valid_context_on_fallback(self):
+        self.put("force", "before\rneedle\rafter")
+        (self.root / "legacy").write_bytes(b"caf\xe9\nneedle ascii\nneedle caf\xe9\n")
+        data = self.call("search_text", query="needle", context_lines=1)
+        matches = {(item["path"], item["line"]): item for item in data["matches"]}
+        self.assertEqual(matches["legacy", 2]["preview"], "needle ascii")
+        self.assertEqual(matches["legacy", 2]["before"], ["[non-UTF-8 context; preview omitted]"])
+        self.assertEqual(matches["legacy", 2]["after"], ["[non-UTF-8 match; preview omitted]"])
+        self.assertEqual(matches["legacy", 3]["column_unit"], "byte")
+        self.assertIn("byte", self.text)
+        self.assertTrue(data["incomplete"])
+        self.assertFalse(data["total_matches_exact"])
+
+    def test_no_phantom_line_on_terminal_cr_and_search_ignores_bom(self):
+        self.put("end", "needle\r")
+        self.put("bom", "\ufeffneedle\n")
+        self.put("long", "needle" + ("x" * 1000))
+        for engine, context in self.engines("rg"):
+            with self.subTest(engine=engine), context:
+                self.assertEqual(self.call("search_text", path="end", query="^$", regex=True)["matches"], [])
+                self.assertEqual(self.call("search_text", path="bom", query="needle")["matches"][0]["column"], 1)
+                data = self.call("search_text", path="long", query="needle")
+                self.assertTrue(data["matches"][0]["preview_truncated"])
+                self.assertIn("truncated", self.text)
+
     def test_incomplete_search_never_reports_exact_zero(self):
         self.put("busy")
         with patch.object(self.runtime, "_search_text_with_rg", return_value=None), \
@@ -157,14 +189,26 @@ class WorkspaceReadTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("git"), "git not installed")
     def test_exclusions_and_ignore_win_over_positive_globs(self):
         subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
-        self.put(".gitignore", "generated/\nignored.py\n")
+        self.put("src/tracked.py")
+        subprocess.run(["git", "add", "src/tracked.py"], cwd=self.root, check=True)
+        self.put(".gitignore", "generated/\nignored.py\ntracked.py\n")
+        for path in ("src/build", "src/tmp/target", "src/code.pyc"):
+            self.put(path)
         for path in ("src/ok.py", "src/deep/also.py", "generated/bad.py", "ignored.py", "other.py"):
             self.put(path)
         cases = [("*.py", {"src/ok.py", "src/deep/also.py", "other.py"}),
+                 ("./src/*.py", {"src/ok.py"}), ("src/*.{py,pyc}", {"src/ok.py", "src/code.pyc"}),
+                 ("src/**", {"src/ok.py", "src/deep/also.py", "src/code.pyc"}),
                  ("src/*.py", {"src/ok.py"}), ("src/**/*.py", {"src/ok.py", "src/deep/also.py"})]
         for binary, tool, key in (("fd", "list_files", "files"), ("rg", "search_text", "matches")):
             for engine, context in self.engines(binary):
                 with self.subTest(engine=engine, tool=tool), context:
+                    if binary == "rg":
+                        target = self.call("search_text", path="src/tracked.py", query="needle")
+                        self.assertEqual(target["matches"], [])
+                    else:
+                        ignored = self.call("list_files", include_ignored=True, glob="src/tracked.py")
+                        self.assertEqual([row["path"] for row in ignored["files"]], ["src/tracked.py"])
                     for pattern, expected in cases:
                         extra = {"query": "needle"} if tool == "search_text" else {}
                         data = self.call(tool, glob=pattern, **extra)

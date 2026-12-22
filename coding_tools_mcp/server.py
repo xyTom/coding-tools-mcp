@@ -132,6 +132,7 @@ DEFAULT_EXCLUDED_NAMES = {
     "__pycache__",
 }
 GREP_MAX_LINE_CHARS = 500
+MAX_READ_FILE_BYTES = 1_048_576
 IMAGE_RESIZE_MAX_DIMENSION = 2000
 SENSITIVE_ENV_RE = re.compile(r"(token|secret|credential|api[_-]?key|password|passwd|private)", re.I)
 SENSITIVE_VALUE_RE = re.compile(
@@ -1048,6 +1049,19 @@ def normalize_rel_display(path: Path, root: Path) -> str:
     return "." if text == "" else text
 
 
+def _matches_segment(name: str, pattern: str) -> bool:
+    """Match brace alternatives within one segment, without a path cross product."""
+    prefix, opening, tail = pattern.partition("{")
+    options, closing, suffix = tail.partition("}")
+    if not (opening and closing and "," in options):
+        return fnmatch.fnmatchcase(name, pattern)
+    if "{" in options or "{" in suffix or options.count(",") >= 128:
+        raise ToolFailure(
+            "INVALID_ARGUMENT", "Use a single brace group of up to 128 alternatives per glob segment.", category="validation",
+        )
+    return any(fnmatch.fnmatchcase(name, prefix + part + suffix) for part in options.split(","))
+
+
 def _matches_globstar_segments(rel: str, pattern: str) -> bool:
     """Allow `**/` to consume zero or more path segments without expanding patterns.
 
@@ -1068,7 +1082,7 @@ def _matches_globstar_segments(rel: str, pattern: str) -> bool:
             reachable = {
                 position + 1
                 for position in reachable
-                if position < len(path_parts) and fnmatch.fnmatchcase(path_parts[position], token)
+                if position < len(path_parts) and _matches_segment(path_parts[position], token)
             }
         if not reachable:
             return False
@@ -1079,8 +1093,8 @@ def matches_any_glob(rel: str, patterns: list[str]) -> bool:
     # A bare pattern matches a basename at any depth. A slash anchors the
     # pattern at the workspace; only a ** segment can consume a slash.
     return any(
-        _matches_globstar_segments(rel, pattern.removeprefix("/")) if "/" in pattern
-        else fnmatch.fnmatchcase(rel.rsplit("/", 1)[-1], pattern)
+        _matches_globstar_segments(rel, pattern.removeprefix("./").removeprefix("/")) if "/" in pattern
+        else _matches_segment(rel.rsplit("/", 1)[-1], pattern)
         for pattern in patterns
     )
 
@@ -1169,7 +1183,7 @@ def _read_rg_matches(
         else:
             line = text.removesuffix("\n").removesuffix("\r")
             raw_line = text.encode("utf-8")
-        if b"\r" in raw_line.removesuffix(b"\n").removesuffix(b"\r"):
+        if b"\r" in raw_line.removesuffix(b"\r\n"):
             # rg's line numbers count LF. Re-run with universal newlines if
             # a bare CR would shift this hit or a later hit in the same file.
             return None
@@ -1592,7 +1606,9 @@ class Workspace:
             return set()
         try:
             completed = subprocess.run(
-                [git, "-C", str(self.root), "check-ignore", "--stdin", "-z"],
+                # Match fd/rg: ignore rules apply even if the index still
+                # contains the file. These filters are for listing/search only.
+                [git, "-C", str(self.root), "check-ignore", "--no-index", "--stdin", "-z"],
                 input=b"\0".join(os.fsencode(path) for path in rel_paths) + b"\0",
                 text=False,
                 stdout=subprocess.PIPE,
@@ -2785,7 +2801,10 @@ class Runtime:
         if truncated:
             warnings.append("content truncated")
         if first_line_exceeds_limit:
-            warnings.append("first selected line exceeds max_bytes; raise max_bytes and reread the same line")
+            if max_bytes >= MAX_READ_FILE_BYTES:
+                warnings.append("first selected line exceeds the read_file maximum; preview only")
+            else:
+                warnings.append("first selected line exceeds max_bytes; raise max_bytes and reread the same line")
         result = {
             "path": resolved.display,
             "content": selected,
@@ -3080,7 +3099,9 @@ class Runtime:
                     elif b"\x00" in data[:4096]:
                         continue
                     else:
-                        text = data.decode("utf-8")
+                        # Match rg's BOM handling. Keep intact lines around a
+                        # malformed one, but never put its bytes in a preview.
+                        text = data.decode("utf-8-sig", errors="surrogateescape")
                 except (OSError, UnicodeDecodeError) as exc:
                     if isinstance(exc, OSError) and path == resolved.path:
                         raise read_failure(exc, resolved.display) from exc
@@ -3091,6 +3112,16 @@ class Runtime:
                 lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
                 if not lines[-1]:
                     lines.pop()
+                previews = lines
+                invalid: set[int] = set()
+                if re.search(r"[\udc80-\udcff]", text):
+                    omissions.add(UnicodeError())
+                    previews = list(lines)
+                    for index, line in enumerate(lines):
+                        if re.search(r"[\udc80-\udcff]", line):
+                            invalid.add(index)
+                            kind = "match" if compiled.search(line) else "context"
+                            previews[index] = f"[non-UTF-8 {kind}; preview omitted]"
                 for index, line in enumerate(lines):
                     found = compiled.search(line)
                     if not found:
@@ -3098,9 +3129,13 @@ class Runtime:
                     total += 1
                     if len(matches) >= max_results:
                         continue
-                    before = lines[max(0, index - context_lines) : index]
-                    after = lines[index + 1 : index + 1 + context_lines]
-                    matches.append(search_match_item(rel, index + 1, found.start() + 1, line, before, after, max_preview_bytes))
+                    before = previews[max(0, index - context_lines) : index]
+                    after = previews[index + 1 : index + 1 + context_lines]
+                    item = search_match_item(rel, index + 1, found.start() + 1, previews[index], before, after, max_preview_bytes)
+                    if index in invalid:
+                        item["column"] = len(line[:found.start()].encode("utf-8", errors="surrogateescape")) + 1
+                        item["column_unit"] = "byte"
+                    matches.append(item)
         truncated = total > len(matches)
         return {
             "query": query,
@@ -3138,7 +3173,7 @@ class Runtime:
         if resolved.display != "." and self.workspace.is_ignored_path(resolved.path):
             return None
         for name in sorted(DEFAULT_EXCLUDED_NAMES):
-            args.extend(["--glob", f"!**/{name}/**"])
+            args.extend(["--glob", f"!**/{name}", "--glob", f"!**/{name}/**"])
         # CRLF-aware anchors plus a bare-CR detector, in one streaming pass.
         # A separate -e rather than --crlf lets rg match a CR itself, so
         # even a bare CR *before* a matching LF line triggers the fallback.
@@ -3207,6 +3242,8 @@ class Runtime:
             "total_matches_exact": not truncated,
             "truncated": truncated,
             "engine": "rg",
+            "incomplete": False,
+            "skipped": {},
             "warnings": ["result limit reached; search stopped early"] if truncated else [],
         }
 
@@ -6406,7 +6443,7 @@ def input_schemas() -> dict[str, dict[str, Any]]:
                 "start_line": {**integer, "minimum": 1, "default": 1},
                 "end_line": {**integer, "minimum": 1},
                 "max_lines": {**integer, "minimum": 1},
-                "max_bytes": {**integer, "minimum": 1, "maximum": 1048576, "default": 131072},
+                "max_bytes": {**integer, "minimum": 1, "maximum": MAX_READ_FILE_BYTES, "default": 131072},
                 "encoding": {**string, "enum": ["utf-8"], "default": "utf-8"},
                 "line_numbers": {
                     **boolean,

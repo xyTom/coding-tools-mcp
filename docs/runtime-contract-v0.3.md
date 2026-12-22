@@ -476,7 +476,8 @@ binary content, and returns continuation metadata when bounded. The
 continuation repeats the workspace-relative path it was given. If even the
 first line is too long, `first_line_exceeds_limit=true` marks a partial
 preview. Raise `max_bytes` and retry the same line; there is no continuation
-to a later line that would silently skip the rest of this one.
+to a later line that would silently skip the rest of this one. At the 1 MiB
+maximum such a line is a preview only.
 
 Every response carries `revision` and `revision_algorithm` (`"sha256"`).
 `revision` is the SHA-256 of the whole file's UTF-8 bytes, computed inside the
@@ -517,7 +518,12 @@ includes default ignored directories as well; hidden entry inclusion is
 independent. For listing and search, patterns with no slash match basenames;
 a slash anchors the pattern to the workspace, `*` matches within one segment,
 and a whole `**` segment spans zero or more directories. Positive filters do
-not override ignore rules or explicit exclusions.
+not override ignore rules or explicit exclusions. Segment patterns allow one
+brace group (`src/*.{py,js}`, up to 128 choices); `./` denotes the workspace.
+Git ignore rules exclude even tracked paths when listing or searching.
+The `engine` names the backend used: native tools also honor their own ignore
+files (`.ignore` and `.rgignore` or `.fdignore`), which the Python fallback does
+not interpret. Use Git ignores or explicit exclusions for portable filtering.
 
 ### search_text
 
@@ -529,7 +535,8 @@ Ripgrep output is consumed incrementally and the process stops once the result
 cap is known to be exceeded. `context_lines=0` does not reread matching files
 for context. Lines are separated by LF, CRLF or CR as in `read_file`; a file
 with bare CRs can cause a fallback to Python. For UTF-8 text, columns are
-one-based Unicode code-point positions, not byte offsets or display widths.
+one-based Unicode code-point positions after any UTF-8 BOM, not byte offsets
+or display widths.
 A byte-only preview explicitly labels its column unit. If reads fail,
 `incomplete`, `skipped` and warnings flag omissions and `total_matches_exact`
 is false.

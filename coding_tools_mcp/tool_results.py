@@ -127,7 +127,8 @@ def _render_read_file(payload: dict[str, Any]) -> str:
             {"path": payload.get("path", ""), "start_line": next_start},
         )
     if payload.get("first_line_exceeds_limit"):
-        hint = "; content truncated; raise max_bytes and reread this line before continuing"
+        reason = (payload.get("warnings") or ["partial first line"])[-1]
+        hint = f"; content truncated; {reason}"
     elif next_call:
         hint = f"; continue with {next_call}"
     else:
@@ -173,7 +174,10 @@ def _render_search(payload: dict[str, Any]) -> str:
         column = match.get("column", "")
         preview = match.get("preview", "")
         location = f"{path}:{line}" + (f":{column}" if column else "")
-        lines.append(f"{location}: {preview}")
+        if match.get("column_unit") == "byte":
+            location += " [byte column]"
+        suffix = " [preview truncated]" if match.get("preview_truncated") else ""
+        lines.append(f"{location}: {preview}{suffix}")
         before = match.get("before")
         after = match.get("after")
         if isinstance(before, list):

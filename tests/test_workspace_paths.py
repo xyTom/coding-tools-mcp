@@ -32,10 +32,13 @@ class WorkspacePathTests(unittest.TestCase):
         self.assertEqual([e["path"] for e in result["structuredContent"]["entries"]], ["file.txt"])
 
     def test_entry_permission_errors_are_not_treated_as_disappearances(self) -> None:
-        """Only a missing entry can be skipped."""
+        """An inaccessible entry must leave a visible diagnostic, not an exact empty result."""
         with patch("coding_tools_mcp.server.entry_for_path", side_effect=PermissionError):
-            with self.assertRaises(PermissionError):
-                self.runtime.list_dir({})
+            result = self.runtime.call_tool("list_dir", {})
+        self.assertFalse(result["isError"])
+        self.assertTrue(result["structuredContent"]["incomplete"])
+        self.assertEqual(result["structuredContent"]["skipped"], {"permission_denied": 1})
+        self.assertIn("incomplete", result["content"][0]["text"].lower())
 
     def test_file_as_ancestor_fails_before_any_write_even_in_dry_run(self) -> None:
         """Both write tools must reject impossible destinations during validation."""
