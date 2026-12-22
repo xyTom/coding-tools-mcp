@@ -1585,23 +1585,30 @@ class Workspace:
 
         # A workspace can contain several independent worktrees, or be
         # inside a larger repo. Git discovers ancestors but not nested repos.
-        # Check a directory itself in its parent; its children use its rules.
+        # Check each nested root in its parent's group before its contents.
+        # Otherwise a fallback traversal can silently re-enter ignored trees.
         repositories: dict[PurePosixPath, bool] = {}
-        groups: dict[str, list[str]] = {}
+        groups: dict[str, set[str]] = {"": set()}
         for path in rel_paths:
             prefix = ""
-            for parent in PurePosixPath(path).parents:
+            for parent in reversed(PurePosixPath(path).parents):
                 if not parent.parts:
-                    break
+                    continue
                 if parent not in repositories:
                     repositories[parent] = os.path.lexists(self.root / parent / ".git")
                 if repositories[parent]:
-                    prefix = parent.as_posix() + "/"
-                    break
-            groups.setdefault(prefix, []).append(path[len(prefix):])
+                    name = parent.as_posix()
+                    groups[prefix].add(name)
+                    prefix = name + "/"
+                    groups.setdefault(prefix, set())
+            groups[prefix].add(path)
 
         ignored: set[str] = set()
-        for prefix, candidates in groups.items():
+        for prefix, entries in groups.items():
+            if prefix.removesuffix("/") in ignored:
+                ignored.update(entries)
+                continue
+            candidates = (entry[len(prefix):] for entry in entries)
             try:
                 completed = subprocess.run(
                     # Like fd/rg, apply ignore rules even to tracked files.
@@ -1616,7 +1623,7 @@ class Workspace:
                 continue
             if completed.returncode in {0, 1}:
                 ignored.update(prefix + os.fsdecode(path) for path in completed.stdout.split(b"\0") if path)
-        return ignored
+        return ignored.intersection(rel_paths)
 
 
 class WorkspaceCommandManager:

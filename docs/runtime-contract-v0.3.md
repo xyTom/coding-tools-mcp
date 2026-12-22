@@ -522,7 +522,8 @@ and a whole `**` segment spans zero or more directories. Positive filters do
 not override ignore rules or explicit exclusions. Segment patterns allow one
 brace group (`src/*.{py,js}`, up to 128 choices); `./` denotes the workspace.
 Git ignore rules exclude even tracked paths when listing or searching.
-Git lookups are grouped by the nearest worktree, including nested repositories.
+Git lookups are grouped per worktree. A nested repository has its own rules,
+but not when an ancestor excludes the entire directory.
 The `engine` names the backend used: native tools also honor their own ignore
 files (`.ignore` and `.rgignore` or `.fdignore`), which the Python fallback does
 not interpret. Use Git ignores or explicit exclusions for portable filtering.

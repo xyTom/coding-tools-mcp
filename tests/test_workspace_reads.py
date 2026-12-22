@@ -71,6 +71,27 @@ class WorkspaceReadTests(unittest.TestCase):
         self.assertEqual({item["path"] for item in result["matches"]},
                          {".github/workflows/check.yml", ".github/workflows/legacy.yml"})
 
+    @unittest.skipUnless(shutil.which("git"), "git not installed")
+    def test_nested_repositories_do_not_reset_ignored_parent_directories(self):
+        roots = (".", "vendor", "docs/example", "services/app", "services/app/samples")
+        for repo in roots:
+            subprocess.run(["git", "init", "-q", repo], cwd=self.root, check=True)
+            self.put(f"{repo}/example.txt")
+        self.put(".gitignore", "vendor/\ndocs/\n")
+        self.put("services/app/.gitignore", "samples/\n")
+        expected = {"example.txt", "services/app/example.txt"}
+        for binary, tool, key in (("fd", "list_files", "files"), ("rg", "search_text", "matches")):
+            for engine, context in self.engines(binary):
+                with self.subTest(engine=engine), context:
+                    args = {"query": "needle"} if tool == "search_text" else {}
+                    self.assertEqual({item["path"] for item in self.call(tool, **args)[key]}, expected)
+                    if tool == "list_files":
+                        all_files = self.call(tool, include_ignored=True)[key]
+                        self.assertEqual({item["path"] for item in all_files},
+                                         {(Path(repo) / "example.txt").as_posix() for repo in roots})
+        self.put("example.txt", "before\rneedle\r")
+        self.assertEqual({item["path"] for item in self.call("search_text", query="needle")["matches"]}, expected)
+
     def test_read_after_disappearance_is_not_an_internal_error(self):
         path = self.put("rotating.txt")
         resolve = self.runtime.resolve_existing
