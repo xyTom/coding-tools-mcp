@@ -764,6 +764,8 @@ are emitted on the page containing their last byte. With tiny limits the
 text can be empty even when the byte cursor advances; follow `next_action`.
 A gap cannot be reconstructed. Invalid UTF-8 is displayed with a warning.
 At the current end of a running stream, poll again at `total_stream_bytes`.
+A final poll can return a replacement character and warning without a new
+byte if the process exited partway through a character.
 The command's regular stdout/stderr polls likewise defer an unfinished UTF-8
 character until its remaining bytes arrive or the stream ends.
 

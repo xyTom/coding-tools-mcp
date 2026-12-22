@@ -119,6 +119,32 @@ class OutputAndPatchTests(unittest.TestCase):
                 if process.poll() is None:
                     process.kill()
 
+    def test_live_poll_flushes_unfinished_utf8_at_exit(self):
+        with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as process:
+            try:
+                command = CommandRun(command_id="live", process=process)
+                command.append_stdout(b"out\xe4")
+                command.append_stderr(b"err\xf0\x9f\x98")
+                self.runtime._remember_output_command(command)
+                offsets = {}
+                for stream in ("stdout", "stderr"):
+                    first = self.call(output_ref="live", stream=stream)
+                    self.assertEqual((first["status"], first["content"]), ("running", stream[3:]))
+                    self.assertFalse(first["warnings"])
+                    offsets[stream] = first["total_stream_bytes"]
+                command.write_input(b"\n")
+                process.wait(timeout=5)
+                for stream, offset in offsets.items():
+                    last = self.call(output_ref="live", stream=stream, offset=offset)
+                    self.assertEqual((last["status"], last["content"]), ("exited", "\ufffd"))
+                    self.assertIn("UTF-8", " ".join(last["warnings"]))
+                    self.assertIsNone(last["next_offset"])
+                    beyond = self.call(output_ref="live", stream=stream, offset=offset + 1)
+                    self.assertEqual(beyond["content"], "")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
     def test_patch_rejects_ambiguous_header_paths_before_writing(self):
         (self.root / "doc.txt").write_bytes(b"same\n")
         (self.root / "source").write_bytes(b"same\n")

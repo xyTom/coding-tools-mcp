@@ -4527,7 +4527,9 @@ class Runtime:
         final = end == len(segment) and (base + end < total_stream_bytes or status != "running")
         content, _ = decode_output_page(
             segment[start:end],
-            previous=segment[max(0, start - 3) : start] if start < end else b"",
+            # A poll at the previous live EOF can become terminal without
+            # receiving another byte. Flush a pending prefix there, not past EOF.
+            previous=segment[max(0, start - 3) : start] if start <= end else b"",
             final=final,
             warnings=warnings,
         )
