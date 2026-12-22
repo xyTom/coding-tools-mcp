@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import io
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from coding_tools_mcp import server as server_module
 from coding_tools_mcp.server import Runtime, Workspace
@@ -13,7 +14,9 @@ from coding_tools_mcp.errors import ToolFailure
 
 class WindowsSubprocessEncodingTests(unittest.TestCase):
     def test_git_ignore_lookup_decodes_as_utf8(self) -> None:
-        workspace = Workspace(Path.cwd())
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / ".git").mkdir()
+        workspace = Workspace(root)
         workspace.git_path = "git"
         completed = subprocess.CompletedProcess(
             ["git"], 0, stdout="ignored-文件.txt\0".encode("utf-8"), stderr=b""
@@ -59,15 +62,16 @@ class WindowsSubprocessEncodingTests(unittest.TestCase):
     def test_fd_file_listing_decodes_as_utf8(self) -> None:
         runtime = Runtime(Path.cwd())
         runtime.workspace.git_path = None
-        completed = subprocess.CompletedProcess(
-            ["fd"], 0, stdout=b"./README.md\0", stderr=b""
-        )
+        process = MagicMock()
+        process.__enter__.return_value = process
+        process.stdout = io.BytesIO(b"./README.md\0")
+        process.wait.return_value = process.poll.return_value = 0
 
         try:
             with (
                 patch.object(server_module, "cached_which", return_value="fd"),
                 patch.object(
-                    server_module.subprocess, "run", return_value=completed
+                    server_module.subprocess, "Popen", return_value=process
                 ) as run,
             ):
                 result = runtime._list_files_with_fd(

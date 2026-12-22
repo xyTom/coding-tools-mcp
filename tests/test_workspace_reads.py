@@ -92,6 +92,157 @@ class WorkspaceReadTests(unittest.TestCase):
         self.put("example.txt", "before\rneedle\r")
         self.assertEqual({item["path"] for item in self.call("search_text", query="needle")["matches"]}, expected)
 
+    @unittest.skipUnless(shutil.which("git"), "git not installed")
+    def test_git_ignore_case_applies_before_result_limits(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        subprocess.run(["git", "config", "core.ignoreCase", "true"], cwd=self.root, check=True)
+        self.put(".gitignore", "*.log\n!keep.LOG\n")
+        self.put("debug.LOG", "needle\nneedle\n")
+        self.put("keep.log")
+        self.assertEqual([e["path"] for e in self.call("list_dir")["entries"]], ["keep.log"])
+        for engine, context in self.engines("fd"):
+            with self.subTest(engine=engine), context:
+                result = self.call("list_files", max_results=1)
+                self.assertEqual([f["path"] for f in result["files"]], ["keep.log"])
+                self.assertFalse(result["truncated"])
+        for engine, context in self.engines("rg"):
+            with self.subTest(engine=engine), context:
+                result = self.call("search_text", query="needle", max_results=1)
+                self.assertEqual([m["path"] for m in result["matches"]], ["keep.log"])
+                self.assertNotIn("debug.LOG", self.text)
+                self.assertEqual(result["total_matches"], 1)
+                self.assertTrue(result["total_matches_exact"])
+                self.assertFalse(result["truncated"])
+
+    @unittest.skipUnless(shutil.which("git"), "git not installed")
+    def test_nested_ignore_does_not_overcount_the_first_excess_hit(self):
+        subprocess.run(["git", "init", "-q", "app"], cwd=self.root, check=True)
+        subprocess.run(["git", "config", "core.ignoreCase", "true"], cwd=self.root / "app", check=True)
+        self.put("app/.gitignore", "*.log\n")
+        self.put("app/debug.LOG")
+        self.put("visible")
+        result = self.call("search_text", query="needle", max_results=1)
+        self.assertEqual([m["path"] for m in result["matches"]], ["visible"])
+        self.assertEqual(result["total_matches"], 1)
+        self.assertTrue(result["total_matches_exact"])
+        self.assertFalse(result["truncated"])
+
+    @unittest.skipUnless(shutil.which("git"), "git not installed")
+    def test_mixed_worktree_case_rules_do_not_hide_included_files(self):
+        # Each search has only one matching file, so a false positive
+        # elsewhere cannot mask a missed inclusion by triggering fallback.
+        for parent, child, name in ((None, True, "keep.log"), (False, True, "keep.log"), (True, False, "debug.LOG")):
+            with self.subTest(parent=parent, child=child):
+                if parent is not None:
+                    subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+                    subprocess.run(["git", "config", "core.ignoreCase", str(parent)], cwd=self.root, check=True)
+                app = self.root / "app"
+                subprocess.run(["git", "init", "-q", "app"], cwd=self.root, check=True)
+                subprocess.run(["git", "config", "core.ignoreCase", str(child)], cwd=app, check=True)
+                self.put("app/.gitignore", "*.log\n!keep.LOG\n")
+                path = self.put("app/" + name)
+                try:
+                    for scope in (".", "app"):
+                        data = self.call("search_text", path=scope, query="needle")
+                        self.assertEqual([m["path"] for m in data["matches"]], ["app/" + name])
+                        data = self.call("list_files", path=scope)
+                        self.assertEqual([m["path"] for m in data["files"]], ["app/" + name])
+                finally:
+                    path.unlink()
+
+    @unittest.skipUnless(shutil.which("git") and shutil.which("rg"), "git and rg required")
+    def test_git_ignore_case_does_not_change_native_ignore_files(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        subprocess.run(["git", "config", "core.ignoreCase", "true"], cwd=self.root, check=True)
+        self.put(".rgignore", "*.skip\n")
+        self.put("omit.skip")
+        self.put("keep.SKIP")
+        self.put(".gitignore", "*.log\n")
+        self.put("omit.LOG")
+        result = self.call("search_text", query="needle")
+        self.assertEqual([m["path"] for m in result["matches"]], ["keep.SKIP"])
+        self.assertEqual(result["engine"], "rg")
+
+    @unittest.skipUnless(shutil.which("git"), "git not installed")
+    def test_git_ignored_candidates_do_not_force_loss_of_native_ignore_rules(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        self.put(".gitignore", "*.log\n")
+        self.put(".ignore", "private.txt\n")
+        self.put("visible.txt")
+        self.put("private.txt")
+        # More candidates than fd's old raw cap; one ignored file would
+        # also trigger Python's universal-newline fallback before filtering.
+        for index in range(1030):
+            self.put(f"ignored-{index}.log", "needle\rnext\n" if index == 0 else "needle\n")
+        if shutil.which("fd") or shutil.which("fdfind"):
+            result = self.call("list_files", max_results=1)
+            self.assertEqual([m["path"] for m in result["files"]], ["visible.txt"])
+            self.assertEqual(result["engine"], "fd")
+            self.assertFalse(result["truncated"])
+        if shutil.which("rg"):
+            with patch.object(self.runtime.workspace, "git_ignored_paths",
+                              wraps=self.runtime.workspace.git_ignored_paths) as checks:
+                result = self.call("search_text", query="needle", max_results=1)
+                self.assertEqual([m["path"] for m in result["matches"]], ["visible.txt"])
+                self.assertEqual(result["engine"], "rg")
+                self.assertTrue(result["total_matches_exact"])
+                self.assertLess(checks.call_count, 40)
+
+    @unittest.skipUnless(shutil.which("git"), "git not installed")
+    def test_failed_ignore_check_is_not_an_exhaustive_result(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        self.put(".gitignore", "*.log\n")
+        self.put("ignored.log")
+        run = subprocess.run
+
+        def fail_check(args, **kwargs):
+            if "check-ignore" in args:
+                return subprocess.CompletedProcess(args, 128, b"", b"")
+            return run(args, **kwargs)
+
+        with patch("coding_tools_mcp.server.subprocess.run", side_effect=fail_check):
+            for tool in ("list_dir", "list_files", "search_text"):
+                response = self.runtime.call_tool(tool, {"query": "needle"} if tool == "search_text" else {})
+                self.assertTrue(response["isError"], response)
+                self.assertEqual(response["structuredContent"]["error"]["code"], "GIT_ERROR")
+                self.assertNotIn("ignored.log", response["content"][0]["text"])
+
+    @unittest.skipIf(os.name == "nt", "colons in POSIX filenames")
+    @unittest.skipUnless(shutil.which("git"), "git not installed")
+    def test_pathspec_like_filenames_do_not_disable_git_ignores(self):
+        subprocess.run(["git", "init", "-q", "app"], cwd=self.root, check=True)
+        self.put("app/.gitignore", "ignored.txt\n*.log\n")
+        for name in ("ignored.txt", "hidden.log", ":(glob)literal", ":ignored.txt", ":!secret.log"):
+            self.put("app/" + name)
+        visible = {"app/:(glob)literal", "app/:ignored.txt"}
+        self.assertEqual({e["path"] for e in self.call("list_dir", path="app")["entries"]}, visible)
+        for binary, tool, key in (("fd", "list_files", "files"), ("rg", "search_text", "matches")):
+            for engine, context in self.engines(binary):
+                with self.subTest(engine=engine), context:
+                    args = {"query": "needle"} if tool == "search_text" else {}
+                    result = self.call(tool, **args)
+                    self.assertEqual({item["path"] for item in result[key]}, visible)
+                    self.assertNotIn("hidden.log", self.text)
+
+    def test_recursive_search_does_not_follow_file_aliases(self):
+        source = self.put("source")
+        try:
+            (self.root / "alias").symlink_to(source.name)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable")
+        for engine, context in self.engines("rg"):
+            with self.subTest(engine=engine), context:
+                data = self.call("search_text", query="needle", max_results=1)
+                self.assertEqual([m["path"] for m in data["matches"]], ["source"])
+                self.assertEqual(data["total_matches"], 1)
+                self.assertTrue(data["total_matches_exact"])
+                self.assertFalse(data["truncated"])
+                explicit = self.call("search_text", path="alias", query="needle")
+                self.assertEqual([m["path"] for m in explicit["matches"]], ["source"])
+        source.write_bytes(b"before\rneedle\r")
+        data = self.call("search_text", query="needle")
+        self.assertEqual([(m["path"], m["line"]) for m in data["matches"]], [("source", 2)])
+
     def test_read_after_disappearance_is_not_an_internal_error(self):
         path = self.put("rotating.txt")
         resolve = self.runtime.resolve_existing

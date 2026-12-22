@@ -31,7 +31,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, cast
+from typing import Any, BinaryIO, cast
 
 from . import __version__
 from .envutils import ENV_PREFIX, truthy_env
@@ -1131,11 +1131,59 @@ def search_match_item(
     return item
 
 
+def _git_checked_rg_events(output: Iterator[str], workspace: Workspace) -> Iterator[dict[str, Any] | None]:
+    """Check a bounded batch before interpreting hits, context, CRs or limits."""
+    batch: list[tuple[str, dict[str, Any]]] = []
+    buffered = 0
+    last_path: str | None = None
+    ignored: set[str] = set()
+
+    def flush() -> Iterator[dict[str, Any]]:
+        nonlocal ignored
+        ignored = workspace.git_ignored_paths(list({name for name, _ in batch}))
+        for name, event in batch:
+            if name not in ignored:
+                yield event
+        batch.clear()
+
+    for raw in output:
+        try:
+            event = json.loads(raw)
+        except json.JSONDecodeError:
+            yield None
+            return
+        if event.get("type") not in {"match", "context", "end"}:
+            continue
+        path = event.get("data", {}).get("path", {})
+        name = path.get("text")
+        if name is None and "bytes" in path:
+            name = os.fsdecode(base64.b64decode(path["bytes"]))
+        if not isinstance(name, str):
+            yield None
+            return
+        # Once a batch has been checked, stream the rest of a large
+        # matching file without launching Git again for each page.
+        rel = Path(name).as_posix()
+        if not workspace.git_path or (not batch and rel == last_path):
+            if rel not in ignored:
+                yield event
+            continue
+        last_path = rel
+        batch.append((rel, event))
+        buffered += len(raw)
+        if len(batch) >= 256 or buffered >= 256 * 1024:
+            yield from flush()
+            buffered = 0
+    if batch:
+        yield from flush()
+
+
 def _read_rg_matches(
-    output: Iterator[str], root: Path, *, context_lines: int, max_results: int, max_preview_bytes: int,
+    output: Iterator[str], workspace: Workspace, *, context_lines: int, max_results: int, max_preview_bytes: int,
     include_globs: list[str], exclude_globs: list[str],
 ) -> tuple[list[dict[str, Any]], bool] | None:
     """Collect line hits and their context from a single ripgrep JSON stream."""
+    root = workspace.root
     matches: list[dict[str, Any]] = []
     truncated = False
     current_path: str | None = None
@@ -1143,10 +1191,8 @@ def _read_rg_matches(
     # Each line in the window is context for the next hit. If it was a hit
     # itself, it also receives the following lines as its trailing context.
     window: deque[tuple[int, str, dict[str, Any] | None]] = deque(maxlen=context_lines)
-    for raw in output:
-        try:
-            event = json.loads(raw)
-        except json.JSONDecodeError:
+    for event in _git_checked_rg_events(output, workspace):
+        if event is None:
             return None
         kind = event.get("type")
         if kind == "end" and truncated:
@@ -1605,6 +1651,8 @@ class Workspace:
 
         ignored: set[str] = set()
         for prefix, entries in groups.items():
+            if not prefix and not any(os.path.lexists(parent / ".git") for parent in (self.root, *self.root.parents)):
+                continue  # Not itself a worktree; still check nested groups.
             if prefix.removesuffix("/") in ignored:
                 ignored.update(entries)
                 continue
@@ -1613,16 +1661,21 @@ class Workspace:
                 completed = subprocess.run(
                     # Like fd/rg, apply ignore rules even to tracked files.
                     [git, "-C", str(self.root / prefix), "check-ignore", "--no-index", "--stdin", "-z"],
-                    input=b"\0".join(os.fsencode(path) for path in candidates) + b"\0",
+                    # check-ignore rejects --literal-pathspecs. A leading
+                    # colon would parse as magic and can abort the entire batch.
+                    input=b"\0".join(os.fsencode("./" + path if path.startswith(":") else path)
+                                     for path in candidates) + b"\0",
                     text=False,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     timeout=2,
                 )
-            except (OSError, subprocess.SubprocessError):
-                continue
-            if completed.returncode in {0, 1}:
-                ignored.update(prefix + os.fsdecode(path) for path in completed.stdout.split(b"\0") if path)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise ToolFailure("GIT_ERROR", "Git ignore rules could not be checked.", retryable=True) from exc
+            if completed.returncode not in {0, 1}:
+                raise ToolFailure("GIT_ERROR", "Git ignore rules could not be checked.")
+            ignored.update(prefix + os.fsdecode(path).removeprefix("./")
+                           for path in completed.stdout.split(b"\0") if path)
         return ignored.intersection(rel_paths)
 
 
@@ -2993,38 +3046,46 @@ class Runtime:
         fd = cached_which("fd", "fdfind")
         if not fd or not resolved.path.is_dir():
             return None
-        # Bound the candidate buffer, not the answer. If fd filled it before
-        # enough eligible entries were found, the Python walker must continue
-        # from scratch rather than claiming an exhaustive listing.
-        cap = max(1024, max_results + 1)
-        args = [
-            fd, "--color=never", "--print0", "--show-errors", "--type", "f", "--type", "l",
-            "--max-results", str(cap),
-        ]
+        args = [fd, "--color=never", "--print0", "--show-errors", "--type", "f", "--type", "l"]
         if include_hidden:
             args.append("--hidden")
         if include_ignored:
             args.append("--no-ignore")
         else:
+            # fd can discard paths that Git re-includes with a differently
+            # cased negation. Let _collect_files check the bounded candidates.
+            if self.workspace.git_path:
+                args.append("--no-ignore-vcs")
             for name in sorted(DEFAULT_EXCLUDED_NAMES):
                 args.extend(["--exclude", name])
         args.extend(["--", ".*", "."])
         try:
-            completed = subprocess.run(
-                args, cwd=str(resolved.path), text=False, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, timeout=10,
-            )
+            # A raw candidate limit can end before the first eligible path.
+            # Stream names instead, keeping fd's own .ignore/.fdignore rules
+            # even when Git filters a large number of candidates.
+            with tempfile.TemporaryFile() as errors, subprocess.Popen(
+                args, cwd=str(resolved.path), text=False, stdout=subprocess.PIPE, stderr=errors,
+            ) as process:
+                assert process.stdout is not None
+                timeout = threading.Timer(10, process.kill)
+                timeout.daemon = True
+                timeout.start()
+                try:
+                    result = self._collect_files(
+                        resolved, nul_paths(resolved.path, process.stdout), ReadOmissions(), patterns, exclude_patterns,
+                        include_hidden=include_hidden, include_ignored=include_ignored, max_results=max_results,
+                        sort_key=sort_key,
+                    )
+                    if result["truncated"]:
+                        process.terminate()
+                    status = process.wait(timeout=1)
+                finally:
+                    timeout.cancel()
+                    if process.poll() is None:
+                        process.kill()
+                if errors.tell() or (not result["truncated"] and status not in {0, 1}):
+                    return None
         except (OSError, subprocess.SubprocessError):
-            return None
-        if completed.returncode not in {0, 1} or completed.stderr:
-            return None
-        # Text mode would normalize CR in a perfectly valid POSIX filename.
-        names = [os.fsdecode(raw) for raw in completed.stdout.split(b"\0") if raw]
-        result = self._collect_files(
-            resolved, (resolved.path / name for name in names), ReadOmissions(), patterns, exclude_patterns,
-            include_hidden=include_hidden, include_ignored=include_ignored, max_results=max_results, sort_key=sort_key,
-        )
-        if len(names) >= cap and not result["truncated"]:
             return None
         result["engine"] = "fd"
         return result
@@ -3067,7 +3128,9 @@ class Runtime:
         for batch in path_batches(walk_files(resolved.path, omissions), 256):
             candidates = []
             for path in batch:
-                if path.is_symlink() and not self.workspace.is_safe_existing_path(path):
+                # Like rg, do not follow aliases during recursive search.
+                # An explicitly requested symlink was already resolved above.
+                if path.is_symlink():
                     continue
                 rel = normalize_rel_display(path, self.workspace.root)
                 if include_globs and not matches_any_glob(rel, include_globs):
@@ -3161,6 +3224,10 @@ class Runtime:
         # Apply the same workspace-relative matcher as the Python walker.
         if resolved.display != "." and self.workspace.is_ignored_path(resolved.path, include_hidden=True):
             return None
+        # A workspace can mix worktrees with opposite core.ignoreCase
+        # values. Leave .rgignore/.ignore to rg, but use Git for Git rules.
+        if self.workspace.git_path:
+            args.append("--no-ignore-vcs")
         for name in sorted(DEFAULT_EXCLUDED_NAMES):
             args.extend(["--glob", f"!**/{name}", "--glob", f"!**/{name}/**"])
         # CRLF-aware anchors plus a bare-CR detector, in one streaming pass.
@@ -3196,7 +3263,7 @@ class Runtime:
         try:
             records = _read_rg_matches(
                 process.stdout,
-                self.workspace.root,
+                self.workspace,
                 context_lines=context_lines,
                 max_results=max_results,
                 max_preview_bytes=max_preview_bytes,
@@ -5077,6 +5144,18 @@ def walk_files(
         for name in files:
             if include_hidden or not name.startswith("."):
                 yield current_path / name
+
+
+def nul_paths(root: Path, stream: BinaryIO) -> Iterator[Path]:
+    """Read fd's byte filenames without translating CR or splitting on LF."""
+    pending = b""
+    while chunk := stream.read(32 * 1024):
+        *names, pending = (pending + chunk).split(b"\0")
+        for name in names:
+            if name:
+                yield root / os.fsdecode(name)
+    if pending:
+        raise OSError("incomplete fd path")
 
 
 def path_batches(paths: Iterator[Path], size: int) -> Iterator[list[Path]]:

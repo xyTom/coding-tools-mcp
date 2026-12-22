@@ -522,8 +522,12 @@ and a whole `**` segment spans zero or more directories. Positive filters do
 not override ignore rules or explicit exclusions. Segment patterns allow one
 brace group (`src/*.{py,js}`, up to 128 choices); `./` denotes the workspace.
 Git ignore rules exclude even tracked paths when listing or searching.
-Git lookups are grouped per worktree. A nested repository has its own rules,
-but not when an ancestor excludes the entire directory.
+With Git installed, lookups are grouped per worktree, including its
+`core.ignoreCase` setting and negated rules. A nested repository has its
+own rules, but not when an ancestor excludes the entire directory. Failed
+ignore checks in a detected worktree return `GIT_ERROR`. Ignore rules filter
+results, not filesystem access: native search can scan ignored files locally
+before the runtime checks its batches of candidate matches.
 The `engine` names the backend used: native tools also honor their own ignore
 files (`.ignore` and `.rgignore` or `.fdignore`), which the Python fallback does
 not interpret. Use Git ignores or explicit exclusions for portable filtering.
@@ -537,6 +541,8 @@ Annotations: `{"title":"Search text","readOnlyHint":true,"destructiveHint":false
 An explicit `path` may name a hidden file or directory (for example,
 `.github/workflows`). Hidden descendants, default exclusions and Git ignores
 remain filtered. Matching a hidden name with a glob alone does not opt it in.
+Recursive search skips symlinks; a directly named in-workspace symlink
+resolves to its target.
 
 Ripgrep output is consumed incrementally and the process stops once the result
 cap is known to be exceeded. `context_lines=0` does not reread matching files
