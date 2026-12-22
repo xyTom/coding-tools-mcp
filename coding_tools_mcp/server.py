@@ -37,6 +37,7 @@ from . import __version__
 from .envutils import ENV_PREFIX, truthy_env
 from .errors import JsonRpcError, ToolFailure
 from .event_log import ToolEventJournal
+from .gitutils import GitScope, bounded_git_files, decode_git, diff_files, split_diff, status_entries
 from .landlock_exec import libc_syscall
 from .oauth import (
     OAUTH_CODE_TTL_SECONDS,
@@ -900,14 +901,14 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
     ),
     "git_status": ToolSpec(
         title="Git status",
-        description="Return git working tree status for the workspace.",
+        description="Return Git status filtered to a literal workspace file or directory. Paths are workspace-relative.",
         read_only=True,
         idempotent=True,
     ),
     "git_diff": ToolSpec(
         title="Git diff",
         description=(
-            "Return unified git diff for workspace changes. Untracked files are included as "
+            "Return unified git diff. Filters are literal workspace paths, not globs. Untracked files are included as "
             "additions by default, so a newly created file is verifiable here."
         ),
         read_only=True,
@@ -915,13 +916,13 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
     ),
     "git_log": ToolSpec(
         title="Git log",
-        description="Return recent git commits with bounded structured metadata.",
+        description="Return recent Git commits, optionally filtered to a literal workspace file or directory.",
         read_only=True,
         idempotent=True,
     ),
     "git_show": ToolSpec(
         title="Git show",
-        description="Return bounded git show output for a revision.",
+        description="Show a Git commit. Filters and structured file paths are literal and workspace-relative.",
         read_only=True,
         idempotent=True,
     ),
@@ -4025,15 +4026,8 @@ class Runtime:
             timeout=timeout,
             env=env,
         )
-        try:
-            stdout = completed.stdout.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-            stderr = completed.stderr.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-        except UnicodeDecodeError as exc:
-            raise ToolFailure(
-                "GIT_ERROR",
-                "Git output is not valid UTF-8; refusing to replace undecodable bytes.",
-                category="runtime",
-            ) from exc
+        stdout = decode_git(completed.stdout).replace("\r\n", "\n").replace("\r", "\n")
+        stderr = decode_git(completed.stderr).replace("\r\n", "\n").replace("\r", "\n")
         return subprocess.CompletedProcess(
             completed.args, completed.returncode, stdout, stderr
         )
@@ -4050,21 +4044,52 @@ class Runtime:
             env=self._git_env() if env is None else env,
         )
 
-    def _git_status_not_repo(self, completed: subprocess.CompletedProcess[str]) -> dict[str, Any]:
-        warnings = []
-        stderr = completed.stderr.strip()
-        if stderr:
-            warnings.append(f"git rev-parse failed: {stderr}")
-        return {"is_repo": False, "clean": True, "entries": [], "truncated": False, "warnings": warnings}
+    def _git_scope(
+        self, filters: list[str], *, env: dict[str, str]
+    ) -> tuple[GitScope | None, list[str]]:
+        # Use one repository for discovery, execution and path conversion.
+        # A target may be a file or a deleted path, neither is a valid -C.
+        root = self.workspace.root
+        targets = [root / name for name in filters] or [root]
+        def containing_directory(path: Path) -> Path:
+            while path != root and not path.is_dir():
+                path = path.parent
+            return path
 
-    def _is_git_repo(self, path: Path, *, env: dict[str, str] | None = None) -> bool:
-        completed = self._run_git_text(
-            [require_git(), "-C", str(path), "rev-parse", "--is-inside-work-tree"], env=env
+        directory = containing_directory(targets[0])
+        # Never apply the first path's repository choice to a second
+        # independent work tree (including a submodule whose .git is a file).
+        if len(targets) > 1:
+            def worktree(path: Path) -> Path:
+                candidate = containing_directory(path)
+                while candidate != root and not (candidate / ".git").exists():
+                    candidate = candidate.parent
+                return candidate
+
+            first = worktree(directory)
+            if any(worktree(item) != first for item in targets[1:]):
+                raise ToolFailure("INVALID_ARGUMENT", "Select paths from one repository.", category="validation")
+        probe = self._run_git_bytes(
+            [require_git(), "-C", str(directory), "rev-parse", "--show-toplevel"], timeout=10, env=env
         )
-        return completed.returncode == 0 and completed.stdout.strip() == "true"
+        if probe.returncode:
+            message = probe.stderr.decode("utf-8", errors="replace").strip()
+            return None, [f"git rev-parse failed: {message}"] if message else []
+        repository = Path(decode_git(probe.stdout).removesuffix("\n")).resolve()
+        cwd = repository if repository.is_relative_to(root) else root
+        if not cwd.is_relative_to(repository):
+            raise ToolFailure("GIT_ERROR", "Git work tree does not contain the selected directory.")
+        paths = []
+        for target in targets:
+            if not target.is_relative_to(cwd):
+                raise ToolFailure("INVALID_ARGUMENT", "Select paths from one repository.", category="validation")
+            paths.append(target.relative_to(cwd).as_posix())
+        if cwd == repository and paths == ["."]:
+            paths = []  # Keep empty commits and merge history at the root.
+        return GitScope(root, repository, cwd, paths), []
 
     def _git_rev_parse(self, path: Path, rev: str, *, env: dict[str, str] | None = None) -> str:
-        completed = self._run_git_text([require_git(), "-C", str(path), "rev-parse", rev], env=env)
+        completed = self._run_git_text([require_git(), "-C", str(path), "rev-parse", "--verify", rev], timeout=10, env=env)
         return completed.stdout.strip() if completed.returncode == 0 else ""
 
     def _git_path_filters(self, args: dict[str, Any]) -> list[str]:
@@ -4544,53 +4569,26 @@ class Runtime:
         include_untracked = bool(args.get("include_untracked", True))
         git = require_git()
         git_env = self._git_env()
-        root_check = self._run_git_text(
-            [git, "-C", str(resolved.path), "rev-parse", "--show-toplevel"], env=git_env
-        )
-        if root_check.returncode != 0:
-            return self._git_status_not_repo(root_check)
-        status_cmd = [git, "-C", str(resolved.path), "status", "--porcelain=v1", "-b"]
-        if not include_untracked:
-            status_cmd.append("--untracked-files=no")
-        completed = self._run_git_text(status_cmd, timeout=10, env=git_env)
-        if completed.returncode != 0:
-            raise ToolFailure("GIT_ERROR", completed.stderr.strip() or "git status failed", category="runtime")
-        lines = completed.stdout.splitlines()
-        branch = ""
-        upstream = ""
-        ahead = 0
-        behind = 0
-        entries: list[dict[str, Any]] = []
-        for line in lines:
-            if line.startswith("## "):
-                branch, upstream, ahead, behind = parse_branch_line(line[3:])
-                continue
-            if not line:
-                continue
-            path_text = line[3:]
-            original = None
-            if " -> " in path_text:
-                original, path_text = path_text.split(" -> ", 1)
-            entries.append(
-                {
-                    "path": path_text,
-                    "original_path": original,
-                    "index_status": line[0],
-                    "worktree_status": line[1],
-                }
-            )
-            if len(entries) >= max_entries:
-                break
+        scope, warnings = self._git_scope([resolved.display], env=git_env)
+        if scope is None:
+            return {"is_repo": False, "clean": False, "entries": [], "truncated": False, "warnings": warnings}
+        cmd = scope.command(git, "status", "--porcelain=v1", "-b", "-z",
+                            "--untracked-files=all" if include_untracked else "--untracked-files=no")
+        completed = self._run_git_bytes(cmd, timeout=10, env=git_env)
+        if completed.returncode:
+            raise ToolFailure("GIT_ERROR", completed.stderr.decode("utf-8", errors="replace").strip() or "git status failed")
+        header, entries, truncated = status_entries(completed.stdout, scope, max_entries)
+        branch, upstream, ahead, behind = parse_branch_line(header)
         return {
             "is_repo": True,
             "branch": branch,
-            "head": self._git_rev_parse(resolved.path, "HEAD", env=git_env),
+            "head": self._git_rev_parse(scope.cwd, "HEAD", env=git_env),
             "upstream": upstream,
             "ahead": ahead,
             "behind": behind,
             "clean": not entries,
             "entries": entries,
-            "truncated": len(entries) >= max_entries and len(lines) > max_entries + 1,
+            "truncated": truncated,
         }
 
     def git_diff(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -4598,112 +4596,65 @@ class Runtime:
         git_env = self._git_env()
         staged = bool(args.get("staged", False))
         unstaged = bool(args.get("unstaged", True))
-        include_untracked = bool(args.get("include_untracked", True))
+        include_untracked = bool(args.get("include_untracked", True)) and unstaged
         context = int(args.get("context_lines", 3))
         max_bytes = int(args.get("max_bytes", 262144))
         path_filters = self._git_path_filters(args)
-        if not self._is_git_repo(self.workspace.root, env=git_env):
+        scope, _ = self._git_scope(path_filters, env=git_env)
+        if scope is None:
             return self._fallback_diff(path_filters, max_bytes)
         chunks: list[bytes] = []
-        if unstaged:
-            chunks.append(self._run_git_diff(git, context, path_filters, cached=False, env=git_env))
-        if staged:
-            chunks.append(self._run_git_diff(git, context, path_filters, cached=True, env=git_env))
+        files: list[dict[str, Any]] = []
         warnings: list[str] = []
-        # A file created by apply_patch is untracked, so plain `git diff` cannot
-        # confirm it exists. Diff each untracked path against an empty file so
-        # an added file is verifiable from the same output as an edited one.
-        if include_untracked and unstaged:
-            untracked_chunks, untracked_warnings = self._untracked_diffs(
-                git, context, path_filters, max_bytes, env=git_env
-            )
-            chunks.extend(untracked_chunks)
-            warnings.extend(untracked_warnings)
-        combined = b""
-        for chunk in chunks:
-            if combined and chunk and not combined.endswith(b"\n"):
-                combined += b"\n"
-            combined += chunk
-        diff_truncation = truncate_text_head(combined.decode("utf-8", errors="replace"), max_lines=DEFAULT_MAX_LINES, max_bytes=max_bytes)
-        diff_text = diff_truncation.content
-        truncated = diff_truncation.truncated
-        if truncated:
+        options = ["--no-ext-diff", "--no-color", "--raw", "--numstat", "-z", f"--unified={context}"]
+        for enabled, flags in ((unstaged, []), (staged, ["--cached"])):
+            if not enabled:
+                continue
+            cmd = scope.command(git, "diff", "--relative", *options, *flags)
+            completed = self._run_git_bytes(cmd, timeout=10, env=git_env)
+            if completed.returncode not in {0, 1}:
+                raise ToolFailure("GIT_ERROR", completed.stderr.decode("utf-8", errors="replace"))
+            chunk, changes = split_diff(completed.stdout, scope)
+            chunks.append(chunk)
+            files.extend(changes)
+        if include_untracked:
+            listing = scope.command(git, "ls-files", "--others", "--exclude-standard", "-z")
+            completed = self._run_git_bytes(listing, timeout=10, env=git_env)
+            if completed.returncode:
+                warnings.append("untracked files could not be listed")
+            else:
+                paths = [name for name in decode_git(completed.stdout).split("\0") if name]
+                if len(paths) > MAX_UNTRACKED_DIFF_FILES:
+                    warnings.append(f"only the first {MAX_UNTRACKED_DIFF_FILES} of {len(paths)} untracked files are diffed")
+                spent = 0
+                for path in paths[:MAX_UNTRACKED_DIFF_FILES]:
+                    if spent >= max_bytes:
+                        warnings.append("untracked diff truncated")
+                        break
+                    display = scope.display(path)
+                    if path.endswith("/"):
+                        warnings.append(f"nested repository not diffed: {display}")
+                        continue
+                    cmd = [git, "-C", str(scope.cwd), "diff", "--no-index", *options, "--", os.devnull, path]
+                    completed = self._run_git_bytes(cmd, timeout=10, env=git_env)
+                    if completed.returncode not in {0, 1}:
+                        warnings.append(f"untracked file could not be diffed: {display}")
+                        continue
+                    chunk, changes = split_diff(completed.stdout, scope)
+                    chunks.append(chunk)
+                    files.extend(changes)
+                    spent += len(chunk)
+        combined = b"".join(chunk if not chunk or chunk.endswith(b"\n") else chunk + b"\n" for chunk in chunks)
+        truncation = truncate_text_head(combined.decode("utf-8", errors="replace"), max_lines=DEFAULT_MAX_LINES, max_bytes=max_bytes)
+        if truncation.truncated:
             warnings.append("diff truncated")
         return {
-            "diff": diff_text,
-            "files": parse_diff_files(diff_text),
-            "include_untracked": include_untracked and unstaged,
-            **truncation_fields(diff_truncation),
+            "diff": truncation.content,
+            "files": bounded_git_files(files, warnings),
+            "include_untracked": include_untracked,
+            **truncation_fields(truncation),
             "warnings": warnings,
         }
-
-    def _untracked_diffs(
-        self,
-        git: str,
-        context: int,
-        path_filters: list[str],
-        max_bytes: int,
-        *,
-        env: dict[str, str] | None = None,
-    ) -> tuple[list[bytes], list[str]]:
-        listing = [git, "-C", str(self.workspace.root), "ls-files", "--others", "--exclude-standard", "-z"]
-        if path_filters:
-            listing.append("--")
-            listing.extend(path_filters)
-        completed = self._run_git_bytes(listing, timeout=10, env=env)
-        if completed.returncode != 0:
-            return [], ["untracked files could not be listed"]
-        paths = [entry for entry in completed.stdout.decode("utf-8", errors="replace").split("\0") if entry]
-        chunks: list[bytes] = []
-        warnings: list[str] = []
-        if len(paths) > MAX_UNTRACKED_DIFF_FILES:
-            warnings.append(
-                f"only the first {MAX_UNTRACKED_DIFF_FILES} of {len(paths)} untracked files are diffed"
-            )
-            paths = paths[:MAX_UNTRACKED_DIFF_FILES]
-        spent = 0
-        for rel in paths:
-            if spent >= max_bytes:
-                warnings.append("untracked diff truncated")
-                break
-            chunk = self._run_git_bytes(
-                [
-                    git,
-                    "-C",
-                    str(self.workspace.root),
-                    "diff",
-                    "--no-index",
-                    f"--unified={context}",
-                    "--",
-                    os.devnull,
-                    rel,
-                ],
-                timeout=10,
-                env=env,
-            )
-            # --no-index reports a difference with exit 1; anything else is a
-            # per-file problem (unreadable path, vanished file) that must not
-            # fail the whole diff.
-            if chunk.returncode not in {0, 1}:
-                warnings.append(f"untracked file could not be diffed: {rel}")
-                continue
-            chunks.append(chunk.stdout)
-            spent += len(chunk.stdout)
-        return chunks, warnings
-
-    def _run_git_diff(
-        self, git: str, context: int, path_filters: list[str], *, cached: bool, env: dict[str, str] | None = None
-    ) -> bytes:
-        cmd = [git, "-C", str(self.workspace.root), "diff", f"--unified={context}"]
-        if cached:
-            cmd.append("--cached")
-        if path_filters:
-            cmd.append("--")
-            cmd.extend(path_filters)
-        completed = self._run_git_bytes(cmd, timeout=10, env=env)
-        if completed.returncode not in {0, 1}:
-            raise ToolFailure("GIT_ERROR", completed.stderr.decode("utf-8", errors="replace"), category="runtime")
-        return completed.stdout
 
     def _fallback_diff(self, path_filters: list[str], max_bytes: int) -> dict[str, Any]:
         selected = set(path_filters)
@@ -4712,7 +4663,7 @@ class Runtime:
         with self.patch_lock:
             baselines = sorted(self.patch_baselines.items())
         for rel, before in baselines:
-            if selected and rel not in selected:
+            if selected and not any(Path(rel).is_relative_to(target) for target in selected):
                 continue
             current_path = self.workspace.resolve_for_write(rel).path
             after = read_text_preserve_newlines(current_path) if current_path.exists() and not current_path.is_dir() else None
@@ -4749,25 +4700,16 @@ class Runtime:
         git_env = self._git_env()
         requested_path = str(args.get("path", "."))
         resolved = self.resolve_existing(requested_path)
-        if not self._is_git_repo(resolved.path, env=git_env):
-            return {"is_repo": False, "commits": [], "truncated": False, "warnings": []}
+        scope, warnings = self._git_scope([resolved.display], env=git_env)
+        if scope is None:
+            return {"is_repo": False, "commits": [], "truncated": False, "warnings": warnings}
         ref = validate_git_ref(str(args.get("ref", "HEAD")))
         max_count = int(args.get("max_count", 20))
         skip = int(args.get("skip", 0))
-        path_filter = resolved.display
-        cmd = [
-            git,
-            "-C",
-            str(self.workspace.root),
-            "log",
-            f"--max-count={max_count + 1}",
-            f"--skip={skip}",
-            "--date=iso-strict",
-            "--pretty=format:%H%x1f%h%x1f%an%x1f%ae%x1f%ad%x1f%s%x1e",
-            ref,
-        ]
-        if path_filter != ".":
-            cmd.extend(["--", path_filter])
+        cmd = scope.command(
+            git, "log", f"--max-count={max_count + 1}", f"--skip={skip}", "--date=iso-strict",
+            "--pretty=format:%H%x1f%h%x1f%an%x1f%ae%x1f%ad%x1f%s%x1e", ref,
+        )
         completed = self._run_git_text(cmd, timeout=10, env=git_env)
         if completed.returncode != 0:
             raise ToolFailure("GIT_ERROR", completed.stderr.strip() or "git log failed", category="runtime")
@@ -4790,7 +4732,7 @@ class Runtime:
         result = {
             "is_repo": True,
             "ref": ref,
-            "path": path_filter,
+            "path": resolved.display,
             "max_count": max_count,
             "skip": skip,
             "commits": commits[:max_count],
@@ -4812,40 +4754,42 @@ class Runtime:
     def git_show(self, args: dict[str, Any]) -> dict[str, Any]:
         git = require_git()
         git_env = self._git_env()
-        if not self._is_git_repo(self.workspace.root, env=git_env):
-            return {"is_repo": False, "content": "", "files": [], "truncated": False, "warnings": []}
+        scope, warnings = self._git_scope(self._git_path_filters(args), env=git_env)
+        if scope is None:
+            return {"is_repo": False, "content": "", "files": [], "truncated": False, "warnings": warnings}
         rev = validate_git_ref(str(args.get("rev", "HEAD")))
         context = int(args.get("context_lines", 3))
         max_bytes = int(args.get("max_bytes", 262144))
         include_diff = bool(args.get("include_diff", True))
-        normalized_filters = self._git_path_filters(args)
-        cmd = [
-            git,
-            "-C",
-            str(self.workspace.root),
-            "show",
-            "--no-ext-diff",
-            "--format=fuller",
-            f"--unified={context}",
-        ]
-        if not include_diff:
-            cmd.append("--no-patch")
-        cmd.append(rev)
-        if normalized_filters:
-            cmd.append("--")
-            cmd.extend(normalized_filters)
+        # Pin the revision so the display and the path records describe the
+        # same commit even if another process moves HEAD between commands.
+        commit = self._git_rev_parse(scope.cwd, f"{rev}^{{commit}}", env=git_env)
+        if not commit:
+            raise ToolFailure("GIT_ERROR", "Cannot resolve Git commit.")
+        options = ["show", "--no-ext-diff", "--no-color"]
+        cmd = scope.command(git, *options, "--relative", "--format=fuller", f"--unified={context}" if include_diff else "--no-patch", commit)
         completed = self._run_git_bytes(cmd, timeout=10, env=git_env)
-        if completed.returncode != 0:
-            raise ToolFailure("GIT_ERROR", completed.stderr.decode("utf-8", errors="replace").strip() or "git show failed", category="runtime")
+        if completed.returncode:
+            raise ToolFailure("GIT_ERROR", completed.stderr.decode("utf-8", errors="replace").strip() or "git show failed")
         truncation = truncate_text_head(completed.stdout.decode("utf-8", errors="replace"), max_lines=DEFAULT_MAX_LINES, max_bytes=max_bytes)
-        content = truncation.content
+        files = []
+        if include_diff:
+            # A combined merge diff ignores --relative for its raw records.
+            # Request repository coordinates explicitly for *all* show records.
+            cmd = scope.command(git, *options, "--no-relative", "--format=", "--raw", "--numstat", "-z", commit)
+            completed = self._run_git_bytes(cmd, timeout=10, env=git_env)
+            if completed.returncode:
+                raise ToolFailure("GIT_ERROR", "Git could not list changed files.")
+            files = diff_files(completed.stdout, scope, from_repository=True)
+        if truncation.truncated:
+            warnings.append("output truncated")
         return {
             "is_repo": True,
             "rev": rev,
-            "content": content,
-            "files": parse_diff_files(content),
+            "content": truncation.content,
+            "files": bounded_git_files(files, warnings),
             **truncation_fields(truncation),
-            "warnings": ["output truncated"] if truncation.truncated else [],
+            "warnings": warnings,
         }
 
     def git_blame(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -4855,41 +4799,28 @@ class Runtime:
         resolved = self.resolve_existing(requested_path)
         if resolved.path.is_dir():
             raise ToolFailure("IS_DIRECTORY", "Path is a directory.", category="validation")
-        if not self._is_git_repo(self.workspace.root, env=git_env):
-            return {"is_repo": False, "path": resolved.display, "lines": [], "truncated": False, "warnings": []}
+        scope, warnings = self._git_scope([resolved.display], env=git_env)
+        if scope is None:
+            return {"is_repo": False, "path": resolved.display, "lines": [], "truncated": False, "warnings": warnings}
         ref_arg = args.get("rev")
         ref = validate_git_ref(str(ref_arg)) if isinstance(ref_arg, str) and ref_arg else None
         start_line = int(args.get("start_line", 1))
         end_line = args.get("end_line")
         max_lines = int(args.get("max_lines", 200))
-        if end_line is None:
-            requested_final_line = start_line + max_lines - 1
-        else:
-            requested_final_line = int(end_line)
-        if requested_final_line < start_line:
-            raise ToolFailure("INVALID_ARGUMENT", "end_line must be >= start_line.", category="validation")
-        requested_lines = requested_final_line - start_line + 1
-        truncated = requested_lines > max_lines
-        final_line = min(requested_final_line, start_line + max_lines - 1)
-        cmd = [
-            git,
-            "-C",
-            str(self.workspace.root),
-            "blame",
-            "--line-porcelain",
-            "-L",
-            f"{start_line},{final_line}",
-        ]
-        if ref:
-            cmd.append(ref)
-        cmd.extend(["--", resolved.display])
+        # Ask for one more *real* line unless the caller chose a shorter range.
+        probe_end = start_line + max_lines
+        if end_line is not None:
+            if int(end_line) < start_line:
+                raise ToolFailure("INVALID_ARGUMENT", "end_line must be >= start_line.", category="validation")
+            probe_end = min(int(end_line), probe_end)
+        cmd = scope.command(git, "blame", "--line-porcelain", "-L", f"{start_line},{probe_end}", *([ref] if ref else []))
         completed = self._run_git_text(cmd, timeout=10, env=git_env)
         if completed.returncode != 0:
             raise ToolFailure("GIT_ERROR", completed.stderr.strip() or "git blame failed", category="runtime")
         lines = parse_git_blame_porcelain(completed.stdout)
-        if len(lines) > max_lines:
-            lines = lines[:max_lines]
-            truncated = True
+        truncated = len(lines) > max_lines
+        lines = lines[:max_lines]
+        final_line = start_line + len(lines) - 1
         result = {
             "is_repo": True,
             "path": resolved.display,
@@ -4901,13 +4832,14 @@ class Runtime:
             "truncated": truncated,
             "warnings": ["line limit reached"] if truncated else [],
         }
-        if truncated and final_line < requested_final_line:
+        if truncated:
             next_arguments: dict[str, Any] = {
                 "path": requested_path,
                 "start_line": final_line + 1,
-                "end_line": requested_final_line,
                 "max_lines": max_lines,
             }
+            if end_line is not None:
+                next_arguments["end_line"] = end_line
             if ref:
                 next_arguments["rev"] = ref
             result["next_action"] = {
@@ -5542,7 +5474,7 @@ def validate_git_ref(ref: str) -> str:
 def parse_git_blame_porcelain(output: str) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     current: dict[str, Any] = {}
-    for raw in output.splitlines():
+    for raw in output.split("\n"):
         parts = raw.split()
         if len(parts) >= 3 and re.fullmatch(r"[0-9a-fA-F^]{40}", parts[0]):
             current = {
@@ -5822,25 +5754,6 @@ def _guard_allow_roots_cached(java_home: str, path_env: str, extra_roots: str) -
         if resolved.is_dir():
             roots.add(str(resolved))
     return tuple(sorted(root for root in roots if root and Path(root).is_absolute()))
-
-
-def parse_diff_files(diff_text: str) -> list[dict[str, Any]]:
-    files: list[dict[str, Any]] = []
-    current: dict[str, Any] | None = None
-    for line in diff_text.splitlines():
-        if line.startswith("diff --git "):
-            parts = line.split()
-            if len(parts) >= 4:
-                path = parts[3][2:] if parts[3].startswith("b/") else parts[3]
-                current = {"path": path, "status": "modified", "binary": False}
-                files.append(current)
-        elif current is not None and line.startswith("new file mode"):
-            current["status"] = "added"
-        elif current is not None and line.startswith("deleted file mode"):
-            current["status"] = "deleted"
-        elif current is not None and line.startswith("Binary files"):
-            current["binary"] = True
-    return files
 
 
 def identify_image(data: bytes, path: Path) -> tuple[str | None, int | None, int | None]:

@@ -722,6 +722,16 @@ Example: `{"output_ref":"command:abc:stdout","offset":0,"limit":4096}`.
 
 ### git_status
 
+Git `path` and `paths` filters are literal workspace-relative names, not
+pathspecs. A directory selects its subtree. Select one repository per call;
+this may be a repository nested in the workspace. If the workspace itself
+is inside a repository, changes outside the workspace are excluded. Status
+entries and the `files` arrays in `git_diff` and `git_show` use workspace
+coordinates, including `original_path` on renames. Use these fields rather
+than parsing patch headers, which are Git display text. The two patch tools
+report at most 1,000 file records, with a warning on overflow, independently
+of the patch text budget.
+
 Inputs: `"path"`, `"include_untracked"`, `"max_entries"`.
 
 Annotations: `{"title":"Git status","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}`.
@@ -753,6 +763,9 @@ Inputs: `"rev"`, `"path"`, `"paths"`, `"include_diff"`, `"context_lines"`, `"max
 Annotations: `{"title":"Git show","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}`.
 
 ### git_blame
+
+`end_line` in a result is the last returned line. Follow `next_action` when
+`truncated` is true, including when no explicit `end_line` was requested.
 
 Inputs: `"path"`, `"rev"`, `"start_line"`, `"end_line"`, `"max_lines"`.
 

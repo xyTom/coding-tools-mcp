@@ -339,15 +339,17 @@ def _render_kill(payload: dict[str, Any]) -> str:
 
 def _render_git_status(payload: dict[str, Any]) -> str:
     if not payload.get("is_repo", True):
-        return "Not a Git repository."
+        return "\n".join(["Not a Git repository.", *_render_warnings(payload)])
     branch = payload.get("branch") or "detached"
     entries = payload.get("entries") if isinstance(payload.get("entries"), list) else []
     lines = [f"## {branch}"]
     for entry in entries:
         if not isinstance(entry, dict):
             continue
+        original = entry.get("original_path")
+        source = f"{_git_display_path(original)} -> " if original else ""
         lines.append(
-            f"{entry.get('index_status', ' ')}{entry.get('worktree_status', ' ')} {entry.get('path', '')}"
+            f"{entry.get('index_status', ' ')}{entry.get('worktree_status', ' ')} {source}{_git_display_path(entry.get('path', ''))}"
         )
     if not entries:
         lines.append("Working tree clean.")
@@ -361,21 +363,34 @@ def _render_key(payload: dict[str, Any], key: str, empty: str) -> str:
     return value if isinstance(value, str) and value else empty
 
 
-def _render_git_diff(payload: dict[str, Any]) -> str:
-    text = _render_key(payload, "diff", "No diff.")
+def _git_display_path(path: str) -> str:
+    if not path.isprintable() or path.strip() != path or " -> " in path:
+        return json.dumps(path, ensure_ascii=False)
+    return path
+
+
+def _render_git_patch(payload: dict[str, Any], key: str, empty: str) -> str:
+    paths = [_git_display_path(row["path"]) for row in payload.get("files", []) if isinstance(row.get("path"), str)]
+    lines = _render_warnings(payload)
+    if paths:
+        lines.append("Workspace paths: " + ", ".join(paths))
+    lines.append(_render_key(payload, key, empty))
     if payload.get("truncated"):
-        text += "\n… diff truncated; raise max_bytes or diff specific paths."
-    return text
+        lines.append("… output truncated; raise max_bytes or narrow paths.")
+    return "\n".join(lines)
+
+
+def _render_git_diff(payload: dict[str, Any]) -> str:
+    return _render_git_patch(payload, "diff", "No diff.")
 
 
 def _render_git_show(payload: dict[str, Any]) -> str:
-    text = _render_key(payload, "content", "No output.")
-    if payload.get("truncated"):
-        text += "\n… output truncated; raise max_bytes or narrow paths."
-    return text
+    return _render_git_patch(payload, "content", "No output.")
 
 
 def _render_git_log(payload: dict[str, Any]) -> str:
+    if not payload.get("is_repo", True):
+        return "\n".join(["Not a Git repository.", *_render_warnings(payload)])
     raw_commits = payload.get("commits")
     commits: list[Any] = raw_commits if isinstance(raw_commits, list) else []
     if not commits:
