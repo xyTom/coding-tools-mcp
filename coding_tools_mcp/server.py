@@ -1055,8 +1055,6 @@ def _matches_globstar_segments(rel: str, pattern: str) -> bool:
     """
     path_parts = rel.split("/")
     pattern_parts = pattern.split("/")
-    if "**" not in pattern_parts[:-1]:
-        return False
     reachable = {0}
     for index, token in enumerate(pattern_parts):
         if token == "**":
@@ -1069,7 +1067,7 @@ def _matches_globstar_segments(rel: str, pattern: str) -> bool:
             reachable = {
                 position + 1
                 for position in reachable
-                if position < len(path_parts) and fnmatch.fnmatch(path_parts[position], token)
+                if position < len(path_parts) and fnmatch.fnmatchcase(path_parts[position], token)
             }
         if not reachable:
             return False
@@ -1077,10 +1075,11 @@ def _matches_globstar_segments(rel: str, pattern: str) -> bool:
 
 
 def matches_any_glob(rel: str, patterns: list[str]) -> bool:
+    # A bare pattern matches a basename at any depth. A slash anchors the
+    # pattern at the workspace; only a ** segment can consume a slash.
     return any(
-        fnmatch.fnmatch(rel, pattern)
-        or PurePosixPath(rel).match(pattern)
-        or _matches_globstar_segments(rel, pattern)
+        _matches_globstar_segments(rel, pattern.removeprefix("/")) if "/" in pattern
+        else fnmatch.fnmatchcase(rel.rsplit("/", 1)[-1], pattern)
         for pattern in patterns
     )
 
@@ -1088,7 +1087,7 @@ def matches_any_glob(rel: str, patterns: list[str]) -> bool:
 def file_entry(path: Path, rel: str, path_stat: os.stat_result) -> dict[str, Any]:
     return {
         "path": rel,
-        "type": "symlink" if path.is_symlink() else "file",
+        "type": "symlink" if stat.S_ISLNK(path_stat.st_mode) else "file",
         "size_bytes": path_stat.st_size,
         "modified": datetime.fromtimestamp(path_stat.st_mtime, timezone.utc).isoformat().replace("+00:00", "Z"),
     }
@@ -1120,12 +1119,14 @@ def search_match_item(
 
 
 def _read_rg_matches(
-    output: Iterator[str], root: Path, *, context_lines: int, max_results: int, max_preview_bytes: int
-) -> tuple[list[dict[str, Any]], bool]:
+    output: Iterator[str], root: Path, *, context_lines: int, max_results: int, max_preview_bytes: int,
+    include_globs: list[str], exclude_globs: list[str],
+) -> tuple[list[dict[str, Any]], bool] | None:
     """Collect line hits and their context from a single ripgrep JSON stream."""
     matches: list[dict[str, Any]] = []
     truncated = False
     current_path: str | None = None
+    eligible = False
     # Each line in the window is context for the next hit. If it was a hit
     # itself, it also receives the following lines as its trailing context.
     window: deque[tuple[int, str, dict[str, Any] | None]] = deque(maxlen=context_lines)
@@ -1133,7 +1134,7 @@ def _read_rg_matches(
         try:
             event = json.loads(raw)
         except json.JSONDecodeError:
-            continue
+            return None
         kind = event.get("type")
         if kind == "end" and truncated:
             break
@@ -1143,28 +1144,47 @@ def _read_rg_matches(
         path = data.get("path", {}).get("text")
         number = data.get("line_number")
         if not isinstance(path, str) or not isinstance(number, int):
-            continue
+            return None  # The Python walker handles undecodable POSIX paths.
         if path != current_path:
             current_path = path
-            rel = normalize_rel_display((root / path).resolve(), root)
+            real = (root / path).resolve()
+            rel = normalize_rel_display(real, root)
+            eligible = (
+                real.is_relative_to(root)
+                and (not include_globs or matches_any_glob(rel, include_globs))
+                and not matches_any_glob(rel, exclude_globs)
+            )
             window.clear()
+        if not eligible:
+            continue
         if window and number != window[-1][0] + 1:
             window.clear()
 
         # rg supplies base64 "bytes" instead of "text" for undecodable lines.
         text = data.get("lines", {}).get("text")
         if text is None:
-            text = f"[non-UTF-8 {kind}; preview omitted]"
-        line = text.replace("\r", "").rstrip("\n")
+            line = f"[non-UTF-8 {kind}; preview omitted]"
+            raw_line = base64.b64decode(data.get("lines", {}).get("bytes", ""))
+        else:
+            line = text.removesuffix("\n").removesuffix("\r")
+            raw_line = text.encode("utf-8")
+        if b"\r" in raw_line.removesuffix(b"\n").removesuffix(b"\r"):
+            # rg's line numbers count LF. Re-run with universal newlines if
+            # a bare CR would shift this hit or a later hit in the same file.
+            return None
         hit = None
         if kind == "match":
             if len(matches) == max_results:
                 truncated = True
             else:
                 submatches = data.get("submatches")
-                column = submatches[0]["start"] + 1 if submatches else 1
+                offset = submatches[0]["start"] if submatches else 0
+                column = len(raw_line[:offset].decode("utf-8", errors="replace")) + 1
                 before = [value for _, value, _ in window]
                 hit = search_match_item(rel, number, column, line, before, [], max_preview_bytes)
+                if text is None:
+                    hit["column"] = offset + 1
+                    hit["column_unit"] = "byte"
                 matches.append(hit)
         if context_lines:
             for _, _, prior in window:
@@ -2654,6 +2674,12 @@ class Runtime:
     def read_file(self, args: dict[str, Any]) -> dict[str, Any]:
         """Read a bounded UTF-8 line range with its file revision and continuation metadata."""
         requested_path = str(args.get("path", ""))
+        try:
+            return self._read_file(args, requested_path)
+        except OSError as exc:
+            raise read_failure(exc, requested_path) from exc
+
+    def _read_file(self, args: dict[str, Any], requested_path: str) -> dict[str, Any]:
         resolved = self.resolve_existing(requested_path)
         if resolved.path.is_dir():
             raise ToolFailure("IS_DIRECTORY", "Path is a directory.", category="validation")
@@ -2723,12 +2749,14 @@ class Runtime:
         actual_end = min(end, total_lines)
         if truncated and selected_parts:
             actual_end = min(total_lines, start_line + len(selected_parts) - 1)
-        next_start_line = actual_end + 1 if truncated and actual_end < min(end, total_lines) else None
+        next_start_line = None
+        if truncated and not first_line_exceeds_limit and actual_end < min(end, total_lines):
+            next_start_line = actual_end + 1
         warnings = []
         if truncated:
             warnings.append("content truncated")
         if first_line_exceeds_limit:
-            warnings.append("first selected line exceeds max_bytes")
+            warnings.append("first selected line exceeds max_bytes; raise max_bytes and reread the same line")
         result = {
             "path": resolved.display,
             "content": selected,
@@ -2778,6 +2806,7 @@ class Runtime:
         sort_key = args.get("sort", "name")
         entries: list[dict[str, Any]] = []
         truncated = False
+        omissions = ReadOmissions()
 
         def visit(directory: Path, depth: int) -> None:
             nonlocal truncated
@@ -2785,7 +2814,11 @@ class Runtime:
                 return
             try:
                 children = list(directory.iterdir())
-            except OSError:
+            except OSError as exc:
+                if directory == resolved.path:
+                    raise read_failure(exc, resolved.display) from exc
+                if not isinstance(exc, FileNotFoundError):
+                    omissions.add(exc)
                 return
             child_rel_paths = [normalize_rel_display(child, self.workspace.root) for child in children]
             ignored = set() if include_ignored else self.workspace.git_ignored_paths(child_rel_paths)
@@ -2798,15 +2831,21 @@ class Runtime:
                 ):
                     continue
                 try:
-                    entries.append(entry_for_path(child, self.workspace.root))
+                    entry = entry_for_path(child, self.workspace.root)
                 except FileNotFoundError:
                     # A build or editor removed this entry after enumeration.
                     continue
-                if len(entries) >= max_entries:
+                except OSError as exc:
+                    omissions.add(exc)
+                    continue
+                if len(entries) == max_entries:
                     truncated = True
                     return
-                if recursive and depth < max_depth and child.is_dir() and not child.is_symlink():
+                entries.append(entry)
+                if recursive and depth < max_depth and entry["type"] == "directory":
                     visit(child, depth + 1)
+                    if truncated:
+                        return
 
         visit(resolved.path, 1)
         entries.sort(key=lambda item: sort_value(item, sort_key))
@@ -2814,7 +2853,7 @@ class Runtime:
             "path": resolved.display,
             "entries": entries,
             "truncated": truncated,
-            "warnings": ["entry limit reached"] if truncated else [],
+            **omissions.fields(["entry limit reached"] if truncated else []),
         }
 
     def list_files(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -2844,38 +2883,65 @@ class Runtime:
         )
         if fast_result is not None:
             return fast_result
+        omissions = ReadOmissions()
+        paths = walk_files(resolved.path, omissions, include_ignored=include_ignored, include_hidden=include_hidden)
+        return self._collect_files(
+            resolved, paths, omissions, patterns, exclude_patterns,
+            include_hidden=include_hidden, include_ignored=include_ignored,
+            max_results=max_results, sort_key=str(args.get("sort", "path")),
+        )
+
+    def _collect_files(
+        self,
+        resolved: ResolvedPath,
+        paths: Iterator[Path],
+        omissions: ReadOmissions,
+        patterns: list[str],
+        exclude_patterns: list[str],
+        *,
+        include_hidden: bool,
+        include_ignored: bool,
+        max_results: int,
+        sort_key: str,
+    ) -> dict[str, Any]:
         files: list[dict[str, Any]] = []
         truncated = False
-        for batch in path_batches(walk_files(resolved.path), 256):
-            # Filter by glob first so git check-ignore only sees candidates.
+        for batch in path_batches(paths, 256):
             candidates = [
                 (path, rel)
-                for path, rel in ((path, normalize_rel_display(path, self.workspace.root)) for path in batch)
-                if matches_any_glob(rel, patterns) and not matches_any_glob(rel, exclude_patterns)
+                for path in batch
+                if matches_any_glob(rel := normalize_rel_display(path, self.workspace.root), patterns)
+                and not matches_any_glob(rel, exclude_patterns)
             ]
             ignored = set() if include_ignored else self.workspace.git_ignored_paths([rel for _, rel in candidates])
             for path, rel in candidates:
-                if path.is_symlink() and not self.workspace.is_safe_existing_path(path):
-                    continue
                 if self.workspace.is_ignored_path(
-                    path,
-                    include_hidden=include_hidden,
-                    include_ignored=include_ignored,
-                    git_ignored=ignored,
+                    path, include_hidden=include_hidden, include_ignored=include_ignored, git_ignored=ignored,
                 ):
                     continue
-                files.append(file_entry(path, rel, path.lstat()))
-                if len(files) >= max_results:
+                try:
+                    info = path.lstat()
+                    if stat.S_ISLNK(info.st_mode) and (not self.workspace.is_safe_existing_path(path) or path.is_dir()):
+                        continue
+                    entry = file_entry(path, rel, info)
+                except FileNotFoundError:
+                    continue  # editor/build removed a candidate; it does not count toward the cap
+                except OSError as exc:
+                    omissions.add(exc)
+                    continue
+                if len(files) == max_results:
                     truncated = True
                     break
+                files.append(entry)
             if truncated:
                 break
-        files.sort(key=lambda item: item["modified"] if args.get("sort") == "modified" else item["path"])
+        files.sort(key=lambda item: item["modified"] if sort_key == "modified" else item["path"])
         return {
             "path": resolved.display,
             "files": files,
             "truncated": truncated,
-            "warnings": ["result limit reached"] if truncated else [],
+            "engine": "python",
+            **omissions.fields(["result limit reached"] if truncated else []),
         }
 
     def _list_files_with_fd(
@@ -2892,91 +2958,41 @@ class Runtime:
         fd = cached_which("fd", "fdfind")
         if not fd or not resolved.path.is_dir():
             return None
-        args_base = [
-            fd,
-            "--glob",
-            "--color=never",
-            "--type",
-            "f",
-            "--type",
-            "l",
-            "--max-results",
-            str(max_results),
-            "--no-require-git",
+        # Bound the candidate buffer, not the answer. If fd filled it before
+        # enough eligible entries were found, the Python walker must continue
+        # from scratch rather than claiming an exhaustive listing.
+        cap = max(1024, max_results + 1)
+        args = [
+            fd, "--color=never", "--print0", "--show-errors", "--type", "f", "--type", "l",
+            "--max-results", str(cap),
         ]
         if include_hidden:
-            args_base.append("--hidden")
+            args.append("--hidden")
         if include_ignored:
-            args_base.append("--no-ignore")
+            args.append("--no-ignore")
         else:
             for name in sorted(DEFAULT_EXCLUDED_NAMES):
-                args_base.extend(["--exclude", name])
-        for pattern in exclude_patterns:
-            args_base.extend(["--exclude", pattern])
-
-        paths: dict[str, Path] = {}
-        for pattern in patterns:
-            effective = pattern
-            args = list(args_base)
-            if "/" in pattern:
-                args.append("--full-path")
-                if not pattern.startswith("/") and not pattern.startswith("**/") and pattern != "**":
-                    effective = f"**/{pattern}"
-            args.extend(["--", effective, "."])
-            try:
-                completed = subprocess.run(
-                    args,
-                    cwd=str(resolved.path),
-                    text=True,
-                    encoding="utf-8",
-                    errors="strict",
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    timeout=10,
-                )
-            except Exception:
-                return None
-            if completed.returncode not in {0, 1}:
-                return None
-            for raw in completed.stdout.splitlines():
-                rel_to_search = raw.strip().removeprefix("./")
-                if not rel_to_search:
-                    continue
-                path = resolved.path / rel_to_search
-                if path.is_symlink() and not self.workspace.is_safe_existing_path(path):
-                    continue
-                rel = normalize_rel_display(path, self.workspace.root)
-                if matches_any_glob(rel, exclude_patterns):
-                    continue
-                paths[rel] = path
-                if len(paths) >= max_results:
-                    break
-            if len(paths) >= max_results:
-                break
-        ignored = set() if include_ignored else self.workspace.git_ignored_paths(list(paths))
-        files: list[dict[str, Any]] = []
-        for rel, path in paths.items():
-            if self.workspace.is_ignored_path(
-                path,
-                include_hidden=include_hidden,
-                include_ignored=include_ignored,
-                git_ignored=ignored,
-            ):
-                continue
-            try:
-                stat = path.lstat()
-            except OSError:
-                continue
-            files.append(file_entry(path, rel, stat))
-        files.sort(key=lambda item: item["modified"] if sort_key == "modified" else item["path"])
-        truncated = len(paths) >= max_results
-        return {
-            "path": resolved.display,
-            "files": files,
-            "truncated": truncated,
-            "engine": "fd",
-            "warnings": ["result limit reached"] if truncated else [],
-        }
+                args.extend(["--exclude", name])
+        args.extend(["--", ".*", "."])
+        try:
+            completed = subprocess.run(
+                args, cwd=str(resolved.path), text=False, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if completed.returncode not in {0, 1} or completed.stderr:
+            return None
+        # Text mode would normalize CR in a perfectly valid POSIX filename.
+        names = [os.fsdecode(raw) for raw in completed.stdout.split(b"\0") if raw]
+        result = self._collect_files(
+            resolved, (resolved.path / name for name in names), ReadOmissions(), patterns, exclude_patterns,
+            include_hidden=include_hidden, include_ignored=include_ignored, max_results=max_results, sort_key=sort_key,
+        )
+        if len(names) >= cap and not result["truncated"]:
+            return None
+        result["engine"] = "fd"
+        return result
 
     def search_text(self, args: dict[str, Any]) -> dict[str, Any]:
         query = str(args.get("query", ""))
@@ -3009,19 +3025,13 @@ class Runtime:
         total = 0
         flags = 0 if case_sensitive else re.IGNORECASE
         try:
-            compiled = re.compile(query, flags) if regex else None
+            compiled = re.compile(query if regex else re.escape(query), flags)
         except re.error as exc:
             raise ToolFailure("INVALID_ARGUMENT", f"Invalid regex: {exc}", category="validation") from exc
-        needle = query if case_sensitive else query.lower()
-
-        roots = [resolved.path] if resolved.path.is_file() else walk_files(resolved.path)
-        for batch in path_batches(roots, 256):
-            # Filter by glob first so git check-ignore runs once per batch of
-            # candidates instead of once per walked file.
+        omissions = ReadOmissions()
+        for batch in path_batches(walk_files(resolved.path, omissions), 256):
             candidates = []
             for path in batch:
-                if path.is_dir():
-                    continue
                 if path.is_symlink() and not self.workspace.is_safe_existing_path(path):
                     continue
                 rel = normalize_rel_display(path, self.workspace.root)
@@ -3036,37 +3046,41 @@ class Runtime:
                     continue
                 try:
                     data = path.read_bytes()
-                except OSError:
-                    continue
-                if b"\x00" in data[:4096]:
-                    continue
-                try:
-                    lines = data.decode("utf-8").splitlines()
-                except UnicodeDecodeError:
-                    continue
-                for index, line in enumerate(lines):
-                    if compiled:
-                        found = compiled.search(line)
-                        if not found:
-                            continue
-                        column = found.start() + 1
+                    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+                        text = data.decode("utf-16")
+                    elif b"\x00" in data[:4096]:
+                        continue
                     else:
-                        literal_index = find_literal(line, needle, case_sensitive)
-                        if literal_index < 0:
-                            continue
-                        column = literal_index + 1
+                        text = data.decode("utf-8")
+                except (OSError, UnicodeDecodeError) as exc:
+                    if isinstance(exc, OSError) and path == resolved.path:
+                        raise read_failure(exc, resolved.display) from exc
+                    omissions.add(exc)
+                    continue
+                # Like opening read_file with newline="": LF, CRLF and CR,
+                # but not form feed, U+2028, or other str.splitlines breaks.
+                lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+                if not lines[-1]:
+                    lines.pop()
+                for index, line in enumerate(lines):
+                    found = compiled.search(line)
+                    if not found:
+                        continue
                     total += 1
                     if len(matches) >= max_results:
                         continue
                     before = lines[max(0, index - context_lines) : index]
                     after = lines[index + 1 : index + 1 + context_lines]
-                    matches.append(search_match_item(rel, index + 1, column, line, before, after, max_preview_bytes))
+                    matches.append(search_match_item(rel, index + 1, found.start() + 1, line, before, after, max_preview_bytes))
+        truncated = total > len(matches)
         return {
             "query": query,
             "matches": matches,
             "total_matches": total,
-            "truncated": total > len(matches),
-            "warnings": ["result limit reached"] if total > len(matches) else [],
+            "total_matches_exact": not omissions.skipped,
+            "truncated": truncated,
+            "engine": "python",
+            **omissions.fields(["result limit reached"] if truncated else []),
         }
 
     def _search_text_with_rg(
@@ -3085,21 +3099,22 @@ class Runtime:
         rg = cached_which("rg")
         if not rg:
             return None
-        args = [rg, "--json", "--line-number", "--color=never"]
+        args = [rg, "--no-config", "--json", "--line-number", "--color=never"]
         if context_lines:
             args.extend(["--context", str(context_lines)])
         if not case_sensitive:
             args.append("--ignore-case")
-        if not regex:
-            args.append("--fixed-strings")
+        # Do not send positive --globs to rg: they override .gitignore.
+        # Apply the same workspace-relative matcher as the Python walker.
+        if resolved.display != "." and self.workspace.is_ignored_path(resolved.path):
+            return None
         for name in sorted(DEFAULT_EXCLUDED_NAMES):
-            args.extend(["--glob", f"!{name}/**"])
-        for pattern in include_globs:
-            args.extend(["--glob", pattern])
-        for pattern in exclude_globs:
-            args.extend(["--glob", f"!{pattern}"])
-        search_path = resolved.display if resolved.display != "." else "."
-        args.extend(["--", query, search_path])
+            args.extend(["--glob", f"!**/{name}/**"])
+        # CRLF-aware anchors plus a bare-CR detector, in one streaming pass.
+        # A separate -e rather than --crlf lets rg match a CR itself, so
+        # even a bare CR *before* a matching LF line triggers the fallback.
+        pattern = query if regex else re.escape(query)
+        args.extend(["-e", f"(?mR:{pattern})", "-e", r"\r[^\n]", "--", resolved.display])
         try:
             process = subprocess.Popen(
                 args,
@@ -3126,13 +3141,19 @@ class Runtime:
         timeout.start()
         assert process.stdout is not None
         try:
-            matches, truncated = _read_rg_matches(
+            records = _read_rg_matches(
                 process.stdout,
                 self.workspace.root,
                 context_lines=context_lines,
                 max_results=max_results,
                 max_preview_bytes=max_preview_bytes,
+                include_globs=include_globs,
+                exclude_globs=exclude_globs,
             )
+            if records is None:
+                process.terminate()
+                return None
+            matches, truncated = records
             if truncated:
                 process.terminate()
         finally:
@@ -4920,12 +4941,54 @@ class Runtime:
         return payload
 
 
-def walk_files(root: Path) -> Iterator[Path]:
+def read_failure(exc: OSError, path: str) -> ToolFailure:
+    if isinstance(exc, FileNotFoundError):
+        return ToolFailure("NOT_FOUND", f"Path not found: {path}", category="not_found")
+    if isinstance(exc, PermissionError):
+        return ToolFailure("READ_DENIED", f"Cannot read {path}: permission denied.", category="permission")
+    return ToolFailure("READ_FAILED", f"Cannot read {path}: I/O error.")
+
+
+@dataclass
+class ReadOmissions:
+    """Count failed reads without retaining an unbounded list of filenames."""
+
+    skipped: dict[str, int] = field(default_factory=dict)
+
+    def add(self, exc: Exception) -> None:
+        kind = "io_error"
+        if isinstance(exc, PermissionError):
+            kind = "permission_denied"
+        elif isinstance(exc, UnicodeError):
+            kind = "unsupported_encoding"
+        self.skipped[kind] = self.skipped.get(kind, 0) + 1
+
+    def fields(self, warnings: list[str]) -> dict[str, Any]:
+        if self.skipped:
+            counts = ", ".join(f"{key}={value}" for key, value in sorted(self.skipped.items()))
+            warnings.append(f"Results incomplete; skipped: {counts}.")
+        return {"incomplete": bool(self.skipped), "skipped": self.skipped, "warnings": warnings}
+
+
+def walk_files(
+    root: Path, omissions: ReadOmissions, *, include_ignored: bool = False, include_hidden: bool = False
+) -> Iterator[Path]:
     if root.is_file() or root.is_symlink():
         yield root
         return
-    for current, dirs, files in os.walk(root, followlinks=False):
-        dirs[:] = [name for name in dirs if name not in DEFAULT_EXCLUDED_NAMES]
+
+    def onerror(exc: OSError) -> None:
+        if exc.filename and Path(exc.filename) == root:
+            raise read_failure(exc, root.name) from exc
+        if not isinstance(exc, FileNotFoundError):
+            omissions.add(exc)
+
+    for current, dirs, files in os.walk(root, followlinks=False, onerror=onerror):
+        dirs[:] = [
+            name for name in dirs
+            if (include_ignored or name not in DEFAULT_EXCLUDED_NAMES)
+            and (include_hidden or not name.startswith("."))
+        ]
         current_path = Path(current)
         for name in files:
             yield current_path / name
@@ -4940,13 +5003,6 @@ def path_batches(paths: Iterator[Path], size: int) -> Iterator[list[Path]]:
             batch = []
     if batch:
         yield batch
-
-
-def find_literal(line: str, needle: str, case_sensitive: bool) -> int:
-    """Return the match index of a pre-normalized needle (lowered unless
-    case_sensitive) in line, or -1."""
-    haystack = line if case_sensitive else line.lower()
-    return haystack.find(needle)
 
 
 def windows_shell_syntax() -> bool:
@@ -5407,12 +5463,12 @@ def is_literal_network_reference_command(command: str) -> bool:
 
 
 def entry_for_path(path: Path, root: Path) -> dict[str, Any]:
-    stat = path.lstat()
-    if path.is_symlink():
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode):
         kind = "symlink"
-    elif path.is_dir():
+    elif stat.S_ISDIR(info.st_mode):
         kind = "directory"
-    elif path.is_file():
+    elif stat.S_ISREG(info.st_mode):
         kind = "file"
     else:
         kind = "other"
@@ -5420,12 +5476,12 @@ def entry_for_path(path: Path, root: Path) -> dict[str, Any]:
         "name": path.name,
         "path": normalize_rel_display(path, root),
         "type": kind,
-        "size_bytes": stat.st_size,
-        "modified": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat().replace("+00:00", "Z"),
+        "size_bytes": info.st_size,
+        "modified": datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat().replace("+00:00", "Z"),
         "is_hidden": path.name.startswith("."),
         "is_ignored": False,
     }
-    if path.is_symlink():
+    if kind == "symlink":
         try:
             item["symlink_target"] = os.readlink(path)
         except OSError:
@@ -6013,6 +6069,11 @@ def output_schemas() -> dict[str, dict[str, Any]]:
         "removals": integer,
         "warnings": string_array,
     }
+    listing = {
+        **truncation,
+        "incomplete": boolean,
+        "skipped": {"type": "object", "additionalProperties": integer},
+    }
     git_text: dict[str, Any] = {"truncated": boolean, "warnings": string_array}
     return {
         "server_info": {
@@ -6047,15 +6108,15 @@ def output_schemas() -> dict[str, dict[str, Any]]:
             "line_numbers": boolean,
             **truncation,
         },
-        "list_dir": {"path": string, "entries": object_array, **truncation},
-        "list_files": {"path": string, "files": object_array, **truncation},
+        "list_dir": {"path": string, "entries": object_array, **listing},
+        "list_files": {"path": string, "files": object_array, "engine": string, **listing},
         "search_text": {
             "query": string,
             "matches": object_array,
             "total_matches": integer,
             "total_matches_exact": boolean,
             "engine": string,
-            **truncation,
+            **listing,
         },
         "apply_patch": patch_result,
         "apply_changes": patch_result,

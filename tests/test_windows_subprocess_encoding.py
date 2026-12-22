@@ -60,7 +60,7 @@ class WindowsSubprocessEncodingTests(unittest.TestCase):
         runtime = Runtime(Path.cwd())
         runtime.workspace.git_path = None
         completed = subprocess.CompletedProcess(
-            ["fd"], 0, stdout="./README.md\n", stderr=""
+            ["fd"], 0, stdout=b"./README.md\0", stderr=b""
         )
 
         try:
@@ -83,8 +83,9 @@ class WindowsSubprocessEncodingTests(unittest.TestCase):
             runtime.close()
 
         self.assertIsNotNone(result)
-        self.assertEqual(run.call_args.kwargs["encoding"], "utf-8")
-        self.assertEqual(run.call_args.kwargs["errors"], "strict")
+        self.assertFalse(run.call_args.kwargs["text"])
+        self.assertIn("--print0", run.call_args.args[0])
+        self.assertEqual(result["files"][0]["path"], "README.md")
 
     def test_rg_search_decodes_as_utf8(self) -> None:
         runtime = Runtime(Path.cwd())

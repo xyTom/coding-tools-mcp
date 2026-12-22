@@ -126,7 +126,9 @@ def _render_read_file(payload: dict[str, Any]) -> str:
             "read_file",
             {"path": payload.get("path", ""), "start_line": next_start},
         )
-    if next_call:
+    if payload.get("first_line_exceeds_limit"):
+        hint = "; content truncated; raise max_bytes and reread this line before continuing"
+    elif next_call:
         hint = f"; continue with {next_call}"
     else:
         hint = "; content truncated; raise max_bytes or request a narrower range"
@@ -145,8 +147,8 @@ def _number_lines(content: str, start_line: Any) -> str:
 def _render_list(payload: dict[str, Any]) -> str:
     entries = payload.get("entries") if isinstance(payload.get("entries"), list) else payload.get("files")
     if not isinstance(entries, list) or not entries:
-        return "No entries found."
-    lines: list[str] = []
+        return "\n".join(_render_warnings(payload) or ["No entries found."])
+    lines = _render_warnings(payload)
     for item in entries:
         if not isinstance(item, dict):
             continue
@@ -161,8 +163,8 @@ def _render_list(payload: dict[str, Any]) -> str:
 def _render_search(payload: dict[str, Any]) -> str:
     matches = payload.get("matches")
     if not isinstance(matches, list) or not matches:
-        return "No matches found."
-    lines: list[str] = []
+        return "\n".join(_render_warnings(payload) or ["No matches found."])
+    lines = _render_warnings(payload)
     for match in matches:
         if not isinstance(match, dict):
             continue

@@ -59,10 +59,11 @@ class ListAndSearchGoldenTests(ComplianceTestCase):
         files = self.client.call_tool("list_files", {"glob": "**/*.js", "max_results": 2})
         payload = self.assert_tool_success(files)
         self.assertIn("src/math.js", self.tool_text(files))
-        entries = payload.get("files") or payload.get("entries") or []
-        if isinstance(entries, list):
-            self.assertLessEqual(len(entries), 2)
-        self.assertTrue(payload.get("truncated", True), f"max_results should report truncation: {payload!r}")
+        self.assertEqual(len(payload["files"]), 2)
+        self.assertFalse(payload["truncated"])
+        limited = self.assert_tool_success(self.client.call_tool("list_files", {"glob": "**/*.js", "max_results": 1}))
+        self.assertEqual(len(limited["files"]), 1)
+        self.assertTrue(limited["truncated"])
 
         all_files = self.client.call_tool("list_files", {"glob": "**/*"})
         all_text = self.tool_text(all_files)
