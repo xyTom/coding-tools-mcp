@@ -3070,7 +3070,9 @@ class Runtime:
                 candidates.append((path, rel))
             ignored = self.workspace.git_ignored_paths([rel for _, rel in candidates])
             for path, rel in candidates:
-                if self.workspace.is_ignored_path(path, git_ignored=ignored):
+                # walk_files excludes hidden descendants, not an explicitly
+                # requested prefix such as .github/workflows or .editorconfig.
+                if self.workspace.is_ignored_path(path, include_hidden=True, git_ignored=ignored):
                     continue
                 try:
                     data = path.read_bytes()
@@ -3150,7 +3152,7 @@ class Runtime:
             args.append("--ignore-case")
         # Do not send positive --globs to rg: they override .gitignore.
         # Apply the same workspace-relative matcher as the Python walker.
-        if resolved.display != "." and self.workspace.is_ignored_path(resolved.path):
+        if resolved.display != "." and self.workspace.is_ignored_path(resolved.path, include_hidden=True):
             return None
         for name in sorted(DEFAULT_EXCLUDED_NAMES):
             args.extend(["--glob", f"!**/{name}", "--glob", f"!**/{name}/**"])
@@ -5066,7 +5068,8 @@ def walk_files(
         ]
         current_path = Path(current)
         for name in files:
-            yield current_path / name
+            if include_hidden or not name.startswith("."):
+                yield current_path / name
 
 
 def path_batches(paths: Iterator[Path], size: int) -> Iterator[list[Path]]:

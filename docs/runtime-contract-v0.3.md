@@ -533,6 +533,10 @@ Inputs: `"query"`, `"path"`, `"regex"`, `"case_sensitive"`, `"include_globs"`, `
 
 Annotations: `{"title":"Search text","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}`.
 
+An explicit `path` may name a hidden file or directory (for example,
+`.github/workflows`). Hidden descendants, default exclusions and Git ignores
+remain filtered. Matching a hidden name with a glob alone does not opt it in.
+
 Ripgrep output is consumed incrementally and the process stops once the result
 cap is known to be exceeded. `context_lines=0` does not reread matching files
 for context. Lines are separated by LF, CRLF or CR as in `read_file`; a file

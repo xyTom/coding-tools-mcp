@@ -41,6 +41,36 @@ class WorkspaceReadTests(unittest.TestCase):
         if shutil.which(name) or (name == "fd" and shutil.which("fdfind")):
             yield name, nullcontext()
 
+    @unittest.skipUnless(shutil.which("git"), "git not installed")
+    def test_search_accepts_an_explicit_hidden_prefix_but_not_hidden_descendants(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        self.put(".editorconfig")
+        self.put(".gitignore", ".github/workflows/generated.yml\n")
+        self.put(".github/workflows/check.yml")
+        self.put(".github/workflows/.local.yml")
+        self.put(".github/workflows/.temp/nested.yml")
+        self.put(".github/workflows/generated.yml")
+        self.put(".github/build/output.yml")
+        expected = {
+            ".": [],
+            ".editorconfig": [".editorconfig"],
+            ".github": [".github/workflows/check.yml"],
+            ".github/workflows": [".github/workflows/check.yml"],
+            ".github/workflows/check.yml": [".github/workflows/check.yml"],
+            ".github/workflows/generated.yml": [],
+            ".github/build/output.yml": [],
+        }
+        for engine, context in self.engines("rg"):
+            with context:
+                for scope, files in expected.items():
+                    with self.subTest(engine=engine, path=scope):
+                        result = self.call("search_text", path=scope, query="needle")
+                        self.assertEqual([row["path"] for row in result["matches"]], files)
+        self.put(".github/workflows/legacy.yml", "before\rneedle\r")
+        result = self.call("search_text", path=".github", query="needle")
+        self.assertEqual({item["path"] for item in result["matches"]},
+                         {".github/workflows/check.yml", ".github/workflows/legacy.yml"})
+
     def test_read_after_disappearance_is_not_an_internal_error(self):
         path = self.put("rotating.txt")
         resolve = self.runtime.resolve_existing
