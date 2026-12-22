@@ -594,7 +594,10 @@ class SessionTelemetry:
             self.record_unknown_tool_call()
             return
         code = _choice(error_code, KNOWN_ERROR_CODES, "UNKNOWN")
-        backend = "git" if tool.startswith("git_") else _choice(engine, {"fd", "rg", "python"})
+        # git_diff may use the runtime's Python baseline. A validation
+        # rejection has no executing backend to attribute at all.
+        default_backend = "git" if tool.startswith("git_") and (ok or code == "GIT_ERROR") else "unknown"
+        backend = _choice(engine, {"fd", "rg", "python"}, default_backend)
         operation = _choice(outcome, COMMAND_OUTCOMES)
         with self._lock:
             if self._finished:

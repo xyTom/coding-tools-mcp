@@ -81,6 +81,8 @@ breakdowns need not appear.
 * `already_applied`, `idempotent_replays`, `breaker_blocks`,
   `truncated` and `incomplete` are separate counters. Available engines
   yield `backend_git`, `backend_python`, `backend_rg` or `backend_fd`.
+  A non-repository `git_diff` uses the Python baseline, not Git. Calls
+  rejected before dispatch do not count toward an engine.
   Omitted reads use `skipped_io_error`, `skipped_permission_denied` and
   `skipped_unsupported_encoding`. Duration buckets are `dur_lt_100ms`,
   `dur_lt_1s`, `dur_lt_10s`, `dur_gte_10s` (mutually exclusive).

@@ -2341,6 +2341,7 @@ class Runtime:
                 return make_tool_result(name, replayed, is_error=replayed.get("ok") is False, content=content)
             payload = handler(args)
             workspace_mutated = payload.pop("_workspace_mutated", None)
+            telemetry_engine = payload.pop("_telemetry_engine", None)
             payload.setdefault("ok", True)
             if payload.get("ok") is False:
                 self._record_breaker_failure(name, fingerprint, payload, breaker_generation)
@@ -2358,7 +2359,7 @@ class Runtime:
                 if name in BREAKER_RESET_COMMAND_TOOLS:
                     self._reset_breaker_on_command_lifecycle(payload)
             self._record_result(idempotency_slot, idempotency_fingerprint, payload)
-            self.emit_tool_trace(name, args, payload, started_at, context=context)
+            self.emit_tool_trace(name, args, payload, started_at, context=context, engine=telemetry_engine)
             content = spec.content_builder(payload) if spec.content_builder else None
             return make_tool_result(name, payload, is_error=payload.get("ok") is False, content=content)
         except ToolFailure as exc:
@@ -2655,6 +2656,7 @@ class Runtime:
         *,
         context: RequestContext | None = None,
         exception: Exception | None = None,
+        engine: str | None = None,
     ) -> None:
         """Record call telemetry and optionally emit a trace with redacted arguments."""
         raw_error = payload.get("error")
@@ -2684,7 +2686,7 @@ class Runtime:
             incomplete=payload.get("incomplete") is True,
             skipped=payload.get("skipped"),
             category=error.get("category"),
-            engine=payload.get("engine"),
+            engine=engine or payload.get("engine"),
             exception=exception,
         )
         if os.environ.get(f"{ENV_PREFIX}_TRACE") != "1":
@@ -4856,6 +4858,7 @@ class Runtime:
         truncated = diff_truncation.truncated
         warnings = ["non-git diff fallback"] + (["diff truncated"] if truncated else [])
         return {
+            "_telemetry_engine": "python",
             "diff": diff_text,
             "files": bounded_git_files(files, warnings),
             **truncation_fields(diff_truncation),

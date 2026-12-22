@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -86,6 +88,29 @@ class WindowTests(unittest.TestCase):
         self.assertEqual([w["error_samples"][0]["consecutive_failures"] for w in windows], [1, 6, 9])
         self.assertEqual(len({w["session_id"] for w in windows}), 1)
         self.assertEqual(sum(w["handshakes"] for w in windows), 1)
+
+    @unittest.skipUnless(shutil.which("git"), "git not installed")
+    def test_diff_backend_tracks_the_implementation_not_the_tool_name(self):
+        _initialize(self.runtime)
+        for expected in ("python", "git"):
+            if expected == "git":
+                subprocess.run(["git", "init", "-q"], cwd=self.runtime.workspace.root, check=True)
+            response = dispatch_rpc(self.runtime, {
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {"name": "git_diff", "arguments": {}},
+            })
+            self.assertFalse(response["result"]["isError"], response)
+            self.assertNotIn("_telemetry_engine", response["result"]["structuredContent"])
+            self.roll()
+            stats = _properties(self.sender.events[-1])["tools"]["git_diff"]
+            backends = {k: v for k, v in stats.items() if k.startswith("backend_")}
+            self.assertEqual(backends, {f"backend_{expected}": 1})
+
+        self.runtime.record_rejected_tool_call("git_diff")
+        self.roll()
+        stats = _properties(self.sender.events[-1])["tools"]["git_diff"]
+        self.assertEqual(stats["err_INVALID_PARAMS"], 1)
+        self.assertFalse(any(key.startswith("backend_") for key in stats))
 
     def test_deferred_outcomes_are_not_calls_or_negative_successes(self):
         _initialize(self.runtime)
