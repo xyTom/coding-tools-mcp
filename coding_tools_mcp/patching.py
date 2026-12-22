@@ -198,7 +198,7 @@ class AtomicPatchCommitter:
     def commit(self, changes: list[StagedFile]) -> None:
         if not changes:
             return
-        self._assert_unique_paths(changes)
+        self.validate_targets(changes)
         mutations = [change for change in changes if change.action != "verify"]
         created_dirs: list[Path] = []
         prepared: dict[Path, Path] = {}
@@ -274,10 +274,25 @@ class AtomicPatchCommitter:
                     _fsync_directory(path.parent)
 
     @staticmethod
-    def _assert_unique_paths(changes: list[StagedFile]) -> None:
+    def validate_targets(changes: list[StagedFile]) -> None:
+        """Check the final staging set, before creating any parent directories."""
         paths = [change.path for change in changes]
         if len(paths) != len(set(paths)):
             raise ToolFailure("PATCH_FAILED", "Patch staged the same path more than once.", category="validation")
+
+        # Moves, copies and repeated patch blocks have already been reduced
+        # to their final actions. Only coexisting files can block each other.
+        writes = {change.path: change.display for change in changes if change.action == "write"}
+        for path, child in writes.items():
+            for parent in path.parents:
+                if parent in writes:
+                    raise ToolFailure(
+                        "PATCH_CONFLICT",
+                        f"Cannot write {child}: {writes[parent]} is a file in the same batch.",
+                        category="conflict",
+                        retryable=False,
+                        details={"path": child, "parent": writes[parent]},
+                    )
 
     @staticmethod
     def _assert_baseline(change: StagedFile) -> None:

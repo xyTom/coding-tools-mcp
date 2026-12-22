@@ -540,6 +540,11 @@ Inputs: `"patch"`, `"dry_run"`, `"idempotency_key"`.
 
 Annotations: `{"title":"Apply patch","readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false}`.
 
+Both write tools check the final batch before creating directories, including
+in dry runs. Creating a file and a descendant of it in one batch is a
+non-retryable `PATCH_CONFLICT`. Ordinary missing parent directories are
+created during execution, never during preview.
+
 Supports `*** Add File`, `*** Update File`, `*** Delete File`, and
 `*** Move to` inside a `*** Begin Patch` / `*** End Patch` envelope.
 
@@ -731,7 +736,10 @@ Retention is head+tail per stream: the earliest bytes (head) and the most
 recent bytes (rolling tail) are kept; the range between them may be evicted
 once the per-stream buffer overflows. Responses report `head_retained_bytes`,
 `evicted_gap_bytes`, and `omitted_bytes`; reads inside the evicted range clamp
-forward to the tail. Offsets remain absolute and stable.
+forward to the tail. Offsets remain absolute and stable. UTF-8 characters
+are emitted on the page containing their last byte. With tiny limits the
+text can be empty even when the byte cursor advances; follow `next_action`.
+A gap cannot be reconstructed. Invalid UTF-8 is displayed with a warning.
 
 `"output_ref"` is a full ref, or a bare command id or `command:<id>` whose
 stream is `"stream"` (default `stdout`); a full ref with a contradicting

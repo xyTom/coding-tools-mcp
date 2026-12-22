@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import codecs
 import ctypes
 import errno
 import hashlib
@@ -1209,6 +1210,25 @@ def truncation_fields(truncation: TextTruncation) -> dict[str, Any]:
 def command_output_refs(command_id: str) -> dict[str, str]:
     """Return stable stdout and stderr paging references for a command."""
     return {stream: f"command:{command_id}:{stream}" for stream in ("stdout", "stderr")}
+
+
+def _decode_output_page(data: bytes, start: int, end: int, *, final: bool, warnings: list[str]) -> str:
+    """Emit each UTF-8 character on the page containing its final byte.
+
+    Seed from at most three contiguous bytes of lookbehind. A page as small
+    as one byte still advances, and repeating any request is stateless.
+    """
+    if start >= len(data):
+        return ""
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    decoder.decode(data[max(0, start - 3) : start])
+    decoder.errors = "strict"
+    try:
+        return decoder.decode(data[start:end], final=final)
+    except UnicodeDecodeError:
+        warnings.append("Output contains invalid or evicted UTF-8 bytes; undecodable text was replaced.")
+        decoder.errors = "replace"
+        return decoder.decode(data[start:end], final=final)
 
 
 def read_output_action(output_ref: str, *, offset: int = 0, limit: int | None = None) -> dict[str, Any]:
@@ -3396,8 +3416,7 @@ class Runtime:
             if not affected:
                 raise ToolFailure("PATCH_FAILED", "No files were modified.", category="validation")
             workspace_mutated = any(change.action != "verify" for change in staged.values())
-            if not dry_run:
-                self._commit_staged_files(list(staged.values()))
+            self._finish_staged_files(list(staged.values()), dry_run=dry_run)
         return {
             "dry_run": dry_run,
             "clean": True,
@@ -3451,8 +3470,7 @@ class Runtime:
             if not affected:
                 raise ToolFailure("PATCH_FAILED", "No files were modified.", category="validation")
             workspace_mutated = any(change.action != "verify" for change in staged.values())
-            if not dry_run:
-                self._commit_staged_files(list(staged.values()))
+            self._finish_staged_files(list(staged.values()), dry_run=dry_run)
         return {
             "dry_run": dry_run,
             "clean": True,
@@ -3686,7 +3704,10 @@ class Runtime:
             return self.resolve_existing(raw_path).display
         return self.workspace.resolve_for_write(raw_path, check_parent=True).display
 
-    def _commit_staged_files(self, staged: list[StagedFile]) -> None:
+    def _finish_staged_files(self, staged: list[StagedFile], *, dry_run: bool) -> None:
+        if dry_run:
+            self.patch_committer.validate_targets(staged)
+            return
         self.patch_committer.commit(staged)
         for change in staged:
             if change.display in self.patch_baselines:
@@ -4395,19 +4416,21 @@ class Runtime:
         # tail [tail_start_offset, total). Serve from whichever segment holds
         # the requested offset; offsets inside the evicted gap clamp forward
         # to the tail. Chunks never span the gap so offsets stay stable.
-        if requested_offset >= tail_start_offset:
-            offset = requested_offset
-            buffer_offset = offset - tail_start_offset
-            chunk = tail[buffer_offset : buffer_offset + limit]
+        status = command.status()
+        if not evicted_gap_bytes:
+            base, segment = 0, head[:tail_start_offset] + tail
         elif requested_offset < head_len:
-            offset = requested_offset
-            chunk = head[offset : min(head_len, offset + limit)]
+            base, segment = 0, head
         else:
-            offset = tail_start_offset
-            chunk = tail[:limit]
-        next_offset = offset + len(chunk) if offset + len(chunk) < total_stream_bytes else None
+            base, segment = tail_start_offset, tail
+        offset = max(base, requested_offset)
+        start = offset - base
+        end = min(len(segment), start + limit)
+        next_offset = base + end if base + end < total_stream_bytes else None
         omitted_bytes = offset - requested_offset
         warnings: list[str] = []
+        final = end == len(segment) and (base + end < total_stream_bytes or status != "running")
+        content = _decode_output_page(segment, start, end, final=final, warnings=warnings)
         if omitted_bytes:
             warnings.append(f"{stream} offset skipped dropped bytes")
         if evicted_gap_bytes:
@@ -4417,7 +4440,6 @@ class Runtime:
             )
         if omitted_bytes:
             self.command_manager.record_omitted_read("read_output")
-        status = command.status()
         self._mark_terminal_observed(command, status)
         result = {
             "command_id": command.command_id,
@@ -4430,7 +4452,7 @@ class Runtime:
             "offset": offset,
             "requested_offset": requested_offset,
             "limit": limit,
-            "content": chunk.decode("utf-8", errors="replace"),
+            "content": content,
             "next_offset": next_offset,
             "total_retained_bytes": len(tail) + min(head_len, tail_start_offset),
             "head_retained_bytes": head_len,
