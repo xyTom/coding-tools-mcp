@@ -92,7 +92,9 @@ HTTP is intended for local MCP clients:
 
 ## Reporting Security Issues
 
-Report security issues privately to repository maintainers. Include the affected tool, minimal reproduction, expected and actual behavior, and whether the issue escapes the workspace, exposes credentials, permits network access, bypasses approval, or survives timeout/cancellation.
+Report security issues privately using GitHub's [Private vulnerability reporting](https://github.com/xyTom/coding-tools-mcp/security/advisories/new) (`Security` → `Report a vulnerability`). Please do not open public issues for suspected vulnerabilities.
+
+Include the affected tool, minimal reproduction, expected and actual behavior, and whether the issue escapes the workspace, exposes credentials, permits network access, bypasses approval, or survives timeout/cancellation.
 
 ## Residual Risks
 
