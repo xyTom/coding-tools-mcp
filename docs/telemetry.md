@@ -48,7 +48,7 @@ Envelope: event name, random install `distinct_id`, UTC `timestamp`
 | Properties | Meaning |
 |---|---|
 | `schema_version`, `sample_rate` | 2 and 1. Counters are unsampled; delivery is best effort. |
-| `session_id`, `window_seq`, `window_duration_ms`, `final` | Random runtime id, sequence starting at 1, elapsed wall duration by monotonic clock (including idle time), emitted at close. Deduplicate by id + sequence. No empty final event; missing final does not imply a crash. |
+| `session_id`, `window_seq`, `window_duration_ms`, `final` | Random runtime id, sequence starting at 1, elapsed wall duration by monotonic clock (including idle time within a window; silent hours roll over), whether this is the final remainder. Deduplicate by id + sequence. No empty final event; missing final does not imply a crash. |
 | `version`, `build`, `install` | Package version, 12 hex digits of the package-source fingerprint or `unknown`, installation category: `index`, `editable`, `local`, `vcs`, `source`, `unknown`. A fingerprint is diagnostic, **not** attestation. |
 | `os`, `arch`, `python`, `transport`, `permission_mode`, `$process_person_profile` | Platform and CPU families, Python major.minor, transport, permission mode, false (no person profile requested). |
 | `legacy_requests`, `modern_requests`, `discover_probes`, `initialize_requests`, `initialize_rejections` | Requests and notifications after envelope and params-object validation, excluding ping. Discover and initialize are subsets. Rejections are handshake validation errors; dispatch can straddle a window boundary. |
@@ -93,7 +93,9 @@ new faults. A new internal fault may displace a noninternal example.
 These are **not** random samples. Estimate rates from counters, never
 by multiplying the number of examples. Each example has `tool`,
 `error_code`, `category`, `stage`, `backend`, `duration_ms`,
-`consecutive_failures` and `client_family`. Only a modern request can name
+`consecutive_failures` and `client_family`. Streaks track one tool and
+error code within a runtime, not an individual user's recovery. A pending
+launch is not a recovered operation. Only a modern request can name
 its own family; other clients' handshakes are never attributed to a call.
 For internal exceptions, `module`, `exception_family` and `fingerprint`
 group a controlled module, source line and exception family into a short
@@ -119,8 +121,11 @@ ORDER BY day
 For older clients, `session_start` and `session_end` count runtime lifecycle
 events, `handshake` is per successful initialization, `tool_summary` holds
 the ordinary call denominators, and `tool_error` is capped. Do not add
-legacy session totals to the matching tool totals. Union distinct install
-identifiers before counting across versions. Expect shifts at day boundaries:
+legacy session totals to the matching tool totals. For v0.5.0 summaries
+that counted pre-handler refusals as executions, subtract
+`err_REPEATED_CALL_BLOCKED` from **both** errors and calls before comparing
+execution error rates. Do not subtract separate `breaker_blocks` counters
+or repeated failures that actually ran. Union distinct install identifiers before counting across versions. Expect shifts at day boundaries:
 windows report observation time, not individual execution timestamps.
 Inspect event volume separately from calls and handshakes. Missing coverage
 or ingest outages are not zero failures.

@@ -60,7 +60,9 @@ class _RecordingSender:
     def __init__(self, events: list[dict[str, Any]]) -> None:
         self.events = events
 
-    def enqueue(self, events: list[dict[str, Any]], *, wake: bool = False) -> None:
+    def enqueue(
+        self, events: list[dict[str, Any]], *, wake: bool = False, expected_mode: str | None = None,
+    ) -> None:
         self.events.extend(events)
 
     def watch(self, session: Any) -> None:

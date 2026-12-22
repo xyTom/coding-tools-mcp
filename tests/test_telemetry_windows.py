@@ -111,6 +111,25 @@ class WindowTests(unittest.TestCase):
         self.assertNotIn("outcome_timeout", late)
         self.assertNotIn("other_runtime", json.dumps(self.sender.events))
 
+    def test_closed_stdin_with_terminal_details_settles_pending_once(self):
+        _initialize(self.runtime)
+        start = {"ok": True, "command_id": "DO_NOT_COLLECT", "operation_outcome": "running"}
+        self.runtime.emit_tool_trace("exec_command", {}, start, time.time())
+        self.roll()
+        for reason in ("stdin_closed", "exited", "exited"):
+            error = {"code": "COMMAND_CLOSED", "details": {
+                "reason": reason, "command_id": "DO_NOT_COLLECT", "operation_outcome": "exited_nonzero",
+            }}
+            self.runtime.emit_tool_trace("write_stdin", {}, {"ok": False, "error": error}, time.time())
+            self.roll()
+        self.runtime.close()
+        windows = [_properties(event) for event in self.sender.events]
+        self.assertEqual([win["pending_commands"] for win in windows], [1, 1, 0, 0])
+        self.assertEqual(windows[2]["tools"]["exec_command"]["deferred_failures"], 1)
+        self.assertNotIn("exec_command", windows[3]["tools"])
+        self.assertEqual(sum(win["tool_errors"] for win in windows), 3)
+        self.assertNotIn("DO_NOT_COLLECT", json.dumps(self.sender.events))
+
     def test_internal_faults_have_safe_diagnostics_even_after_one_error_crowds_the_window(self):
         _initialize(self.runtime, client_name="NOT_A_PUBLIC_VALUE")
         for _ in range(200):
@@ -171,6 +190,43 @@ class WindowTests(unittest.TestCase):
         self.runtime.close()
         window = _properties(self.sender.events[0])
         self.assertEqual((window["legacy_requests"], window["handshakes"], window["tool_calls"]), (1, 0, 0))
+
+    def test_debug_window_keeps_its_local_delivery_mode(self):
+        with scrubbed_env(CODING_TOOLS_MCP_TELEMETRY="debug"), patch.object(self.sender, "enqueue") as enqueue:
+            _initialize(self.runtime)
+            self.runtime.close()
+        self.assertEqual(enqueue.call_count, 1)
+        self.assertEqual(enqueue.call_args.kwargs["expected_mode"], "debug")
+
+    def test_silent_hours_do_not_change_the_next_window_duration(self):
+        with patch.object(telemetry, "time") as clock:
+            clock.monotonic.return_value = 0
+            self.session.record_request("legacy", "tools/list")
+            for hour in (1, 2, 3):
+                clock.monotonic.return_value = hour * telemetry.WINDOW_SECONDS
+                self.session.flush_due()
+            self.session.record_request("legacy", "tools/list")
+            self.session.flush_due()
+            self.assertEqual(len(self.sender.events), 1)
+            clock.monotonic.return_value += 10
+            self.session.finish()
+        self.assertEqual(_properties(self.sender.events[-1])["window_duration_ms"], 10_000)
+
+    def test_failed_deferred_operation_does_not_reset_launch_streak(self):
+        _initialize(self.runtime)
+        for cid, outcome in (("A", "exited_nonzero"), ("B", "exited_0")):
+            self.session.record_tool_call("exec_command", ok=False, error_code="INVALID_ARGUMENT",
+                                          duration_ms=1, truncated=False)
+            self.session.record_tool_call("exec_command", ok=True, error_code=None, duration_ms=1,
+                                          truncated=False, outcome="running", command_id=cid)
+            self.roll()
+            self.session.record_tool_call("read_output", ok=True, error_code=None, duration_ms=1,
+                                          truncated=False, outcome=outcome, command_id=cid)
+        self.runtime.close()
+        streaks = [sample["consecutive_failures"] for event in self.sender.events
+                   for sample in _properties(event)["error_samples"]]
+        self.assertEqual(streaks, [1, 2])
+        self.assertEqual(self.session.consecutive_failures("exec_command", "INVALID_ARGUMENT"), 0)
 
     def test_bad_dependencies_do_not_change_mcp_results_or_close(self):
         with patch.object(telemetry, "_get_sender", side_effect=RuntimeError("sender unavailable")):

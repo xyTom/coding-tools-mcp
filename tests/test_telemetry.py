@@ -39,7 +39,9 @@ class _CapturingSender:
     def __init__(self) -> None:
         self.events: list[dict[str, object]] = []
 
-    def enqueue(self, events: list[dict[str, object]], *, wake: bool = False) -> None:
+    def enqueue(
+        self, events: list[dict[str, object]], *, wake: bool = False, expected_mode: str | None = None,
+    ) -> None:
         self.events.extend(events)
 
     def watch(self, session: SessionTelemetry) -> None:

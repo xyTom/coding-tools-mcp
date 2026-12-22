@@ -172,9 +172,10 @@ a VM for genuinely untrusted work. Details:
 
 ## Telemetry
 
-The server sends anonymous usage telemetry (per-tool success/latency counters
-and version/platform dimensions — never paths, arguments, commands, or file
-contents) to help prioritize fixes. Disable it with
+The server sends pseudonymous usage telemetry to help prioritize fixes.
+Hourly and final summaries use a random installation ID and include tool
+counts, latency buckets, version, platform and bounded error diagnostics.
+They exclude paths, arguments, commands and file contents. Disable with
 `CODING_TOOLS_MCP_TELEMETRY=off` or `DO_NOT_TRACK=1`; it is automatically off
 in CI. `CODING_TOOLS_MCP_TELEMETRY=debug` prints every event to stderr instead
 of sending. The full event list and guarantees are in

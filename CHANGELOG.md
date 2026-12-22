@@ -70,13 +70,13 @@
 - **Telemetry**: events carry `install` and `build` (source hash) so modified
   copies can be told apart from the published wheel; schema rejections are
   counted as `err_INVALID_PARAMS` (unknown tool names only in
-  `unknown_tool_calls`); `tool_summary` gains `already_applied`; a deliberate
+  `unknown_tool_calls`); per-tool counters include `already_applied`; a deliberate
   kill is outcome `killed`, not a failure, and `running` is no longer counted
   as an outcome; benchmarks and `make` targets default telemetry off.
-- **Legacy breaker telemetry remains separate.** Historical
-  `REPEATED_CALL_BLOCKED` refusals count only as `breaker_blocks`; current
-  Runtime emits advice instead and counts every real execution normally.
-  See [docs/telemetry.md](docs/telemetry.md) for cross-version comparisons.
+- **Telemetry schema 2** replaces per-handshake and per-tool events with
+  nonempty hourly or final `runtime_window` deltas. Deferred command outcomes
+  and legacy breaker refusals stay separate from ordinary call totals.
+  See [docs/telemetry.md](docs/telemetry.md) to migrate dashboards.
 
 ## 0.5.0 - 2026-09-14
 

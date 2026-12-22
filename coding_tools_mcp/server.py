@@ -2583,6 +2583,13 @@ class Runtime:
         error = raw_error if isinstance(raw_error, dict) else {}
         duration_ms = int((time.time() - started_at) * 1000)
         raw_outcome = payload.get("operation_outcome")
+        # A failed write can still be the first observation of a finished
+        # process. Reconcile the launch independently of the failed observer.
+        terminal = payload
+        if name == "write_stdin" and error.get("code") == "COMMAND_CLOSED":
+            details = error.get("details")
+            if isinstance(details, dict) and details.get("reason") == "exited":
+                terminal = details
         # `context` is passed on as the opaque per-request fact it is: the
         # runtime neither reads the client identity in it nor branches on it.
         self.telemetry.record_tool_call(
@@ -2592,8 +2599,8 @@ class Runtime:
             duration_ms=duration_ms,
             truncated=bool(payload.get("truncated")),
             context=context,
-            outcome=raw_outcome,
-            command_id=payload.get("command_id"),
+            outcome=terminal.get("operation_outcome"),
+            command_id=terminal.get("command_id"),
             already_applied=payload.get("already_applied") is True,
             idempotent_replay=payload.get("idempotent_replay") is True,
             incomplete=payload.get("incomplete") is True,

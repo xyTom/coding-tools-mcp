@@ -366,12 +366,14 @@ class _Sender:
         with self._wake:
             self._sessions.add(session)
 
-    def enqueue(self, events: list[dict[str, Any]], *, wake: bool = False) -> None:
+    def enqueue(
+        self, events: list[dict[str, Any]], *, wake: bool = False, expected_mode: str | None = None,
+    ) -> None:
         mode = telemetry_mode()
         for event in events:
             size = len(_wire_bytes(event))
             with self._wake:
-                if mode == "off":
+                if mode == "off" or (expected_mode is not None and expected_mode != mode):
                     self._counts["disabled"] += 1
                 elif size > MAX_EVENT_BYTES:
                     self._counts["dropped_oversize"] += 1
@@ -611,7 +613,7 @@ class SessionTelemetry:
                 self._failure_streaks[(tool, code)] = streak
                 if len(self._failure_streaks) > MAX_TRACKED_FAILURE_STREAKS:
                     self._failure_streaks.pop(next(iter(self._failure_streaks)))
-            elif operation not in FAILED_OPERATION_OUTCOMES or tool != "exec_command":
+            elif tool != "exec_command" or (operation != "running" and operation not in FAILED_OPERATION_OUTCOMES):
                 self._clear_streaks_locked(tool)
             if not enabled:
                 return
@@ -729,6 +731,7 @@ class SessionTelemetry:
                 retention = {key: max(0, value - self._retention[key]) for key, value in current.items()}
                 self._retention = current
                 if not self._tools and not any(self._counts.values()) and not any(retention.values()):
+                    self._window_started = time.monotonic()
                     return
                 self._window_seq += 1
                 mode = self._mode
@@ -752,8 +755,7 @@ class SessionTelemetry:
             if telemetry_mode() != mode:
                 return
             event = self._window_event(properties)
-            if telemetry_mode() == mode:
-                _get_sender().enqueue([event], wake=True)
+            _get_sender().enqueue([event], wake=True, expected_mode=mode)
         except Exception:  # noqa: BLE001 - never interrupt the MCP runtime or its shutdown
             return
 
