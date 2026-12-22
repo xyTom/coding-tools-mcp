@@ -1578,27 +1578,45 @@ class Workspace:
         return is_relative_to(resolved, self.root)
 
     def git_ignored_paths(self, rel_paths: list[str]) -> set[str]:
-        if not rel_paths:
-            return set()
+        """Check each batch relative to the worktree that owns its entries."""
         git = self.git_path
-        if not git:
+        if not git or not rel_paths:
             return set()
-        try:
-            completed = subprocess.run(
-                # Match fd/rg: ignore rules apply even if the index still
-                # contains the file. These filters are for listing/search only.
-                [git, "-C", str(self.root), "check-ignore", "--no-index", "--stdin", "-z"],
-                input=b"\0".join(os.fsencode(path) for path in rel_paths) + b"\0",
-                text=False,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                timeout=2,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return set()
-        if completed.returncode not in {0, 1}:
-            return set()
-        return {os.fsdecode(path) for path in completed.stdout.split(b"\0") if path}
+
+        # A workspace can contain several independent worktrees, or be
+        # inside a larger repo. Git discovers ancestors but not nested repos.
+        # Check a directory itself in its parent; its children use its rules.
+        repositories: dict[PurePosixPath, bool] = {}
+        groups: dict[str, list[str]] = {}
+        for path in rel_paths:
+            prefix = ""
+            for parent in PurePosixPath(path).parents:
+                if not parent.parts:
+                    break
+                if parent not in repositories:
+                    repositories[parent] = os.path.lexists(self.root / parent / ".git")
+                if repositories[parent]:
+                    prefix = parent.as_posix() + "/"
+                    break
+            groups.setdefault(prefix, []).append(path[len(prefix):])
+
+        ignored: set[str] = set()
+        for prefix, candidates in groups.items():
+            try:
+                completed = subprocess.run(
+                    # Like fd/rg, apply ignore rules even to tracked files.
+                    [git, "-C", str(self.root / prefix), "check-ignore", "--no-index", "--stdin", "-z"],
+                    input=b"\0".join(os.fsencode(path) for path in candidates) + b"\0",
+                    text=False,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if completed.returncode in {0, 1}:
+                ignored.update(prefix + os.fsdecode(path) for path in completed.stdout.split(b"\0") if path)
+        return ignored
 
 
 class WorkspaceCommandManager:

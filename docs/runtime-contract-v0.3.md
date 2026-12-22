@@ -522,6 +522,7 @@ and a whole `**` segment spans zero or more directories. Positive filters do
 not override ignore rules or explicit exclusions. Segment patterns allow one
 brace group (`src/*.{py,js}`, up to 128 choices); `./` denotes the workspace.
 Git ignore rules exclude even tracked paths when listing or searching.
+Git lookups are grouped by the nearest worktree, including nested repositories.
 The `engine` names the backend used: native tools also honor their own ignore
 files (`.ignore` and `.rgignore` or `.fdignore`), which the Python fallback does
 not interpret. Use Git ignores or explicit exclusions for portable filtering.
@@ -555,6 +556,9 @@ created during execution, never during preview.
 
 Supports `*** Add File`, `*** Update File`, `*** Delete File`, and
 `*** Move to` inside a `*** Begin Patch` / `*** End Patch` envelope.
+Each header uses exactly one space after its colon. Paths with leading or
+trailing whitespace fail validation rather than silently targeting another
+file. Use `apply_changes` for literal whitespace or newline-bearing names.
 
 ```text
 *** Begin Patch

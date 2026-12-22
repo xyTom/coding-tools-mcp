@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -117,6 +118,43 @@ class OutputAndPatchTests(unittest.TestCase):
             finally:
                 if process.poll() is None:
                     process.kill()
+
+    def test_patch_rejects_ambiguous_header_paths_before_writing(self):
+        (self.root / "doc.txt").write_bytes(b"same\n")
+        (self.root / "source").write_bytes(b"same\n")
+        for name in (" doc.txt", "doc.txt ", "\tdoc.txt"):
+            for action in ("Add File", "Delete File", "Update File", "Move to"):
+                header = f"*** {action}: {name}\n"
+                if action == "Move to":
+                    header = "*** Update File: source\n" + header
+                if action == "Add File":
+                    header += "+revised\n"
+                if action in ("Update File", "Move to"):
+                    header += "@@\n-same\n+revised\n"
+                request = "*** Begin Patch\n*** Add File: other\n+staged\n" + header + "*** End Patch\n"
+                for dry in (True, False):
+                    with self.subTest(name=name, action=action, dry=dry):
+                        response = self.runtime.call_tool("apply_patch", {"patch": request, "dry_run": dry})
+                        self.assertTrue(response["isError"])
+                        self.assertEqual(response["structuredContent"]["error"]["code"], "PATCH_FAILED")
+                        self.assertIn("apply_changes", response["content"][0]["text"])
+                        self.assertEqual((self.root / "doc.txt").read_bytes(), b"same\n")
+                        self.assertTrue((self.root / "source").exists())
+                        self.assertFalse((self.root / "other").exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX padded filenames")
+    def test_padded_path_roundtrips_through_revision_checked_changes(self):
+        padded = " doc.txt "
+        for name in ("doc.txt", padded):
+            (self.root / name).write_bytes(b"same\n")
+        read = self.runtime.call_tool("read_file", {"path": padded})["structuredContent"]
+        change = {"action": "edit", "path": read["path"], "revision": read["revision"],
+                  "edits": [{"op": "replace", "line": 1, "content": "revised"}]}
+        for dry in (True, False):
+            response = self.runtime.call_tool("apply_changes", {"changes": [change], "dry_run": dry})
+            self.assertFalse(response["isError"], response)
+            self.assertEqual((self.root / padded).read_bytes(), b"same\n" if dry else b"revised\n")
+            self.assertEqual((self.root / "doc.txt").read_bytes(), b"same\n")
 
     def test_batch_conflicts_are_rejected_before_writing_in_either_order(self):
         for paths in (["note", "note/sub/part"], ["note/sub/part", "note"]):

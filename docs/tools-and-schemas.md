@@ -161,6 +161,11 @@ is not uniform disqualifies the grade rather than being approximated.
 
 ### Primary paths, overwrites, and idempotency
 
+A file header takes one space after the colon, then a nonempty path. Spaces
+inside a name are preserved. Extra padding at either end is ambiguous and
+rejected as `PATCH_FAILED`. Use `apply_changes` with the exact `path` from
+`read_file` for names with leading or trailing whitespace or line breaks.
+
 `apply_patch` follows the Codex tool-entry path rules. Each operation's primary
 path may appear only once in an envelope after workspace resolution, so
 `a.txt` and `./a.txt` are the same primary path and a duplicate is rejected

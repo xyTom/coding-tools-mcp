@@ -4,6 +4,13 @@
 
 ### Fixed
 
+- Git status, diff and show expose literal, workspace-relative paths from
+  machine records. Filtered history and blame support removed files. Patch
+  headers reject ambiguous padding rather than editing a different file.
+- Search and listing agree on portable globs, Git ignores, Unicode columns
+  and result limits. Partial reads no longer look like clean empty results.
+- Keep UTF-8 characters intact across paged or growing command output.
+  Both patch tools reject conflicting file/descendant writes in preview.
 - Ripgrep-backed `search_text` gets matches and surrounding lines from the
   same search, including context in BOM-marked UTF-16 files. Byte-only lines
   show an explicit placeholder when no text preview is available.

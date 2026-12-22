@@ -187,6 +187,29 @@ class WorkspaceReadTests(unittest.TestCase):
         self.assertIn("incomplete", self.text.lower())
 
     @unittest.skipUnless(shutil.which("git"), "git not installed")
+    def test_nested_git_ignores_apply_to_list_and_search_fallbacks(self):
+        for repo in ("first", "second"):
+            subprocess.run(["git", "init", "-q", repo], cwd=self.root, check=True)
+            self.put(f"{repo}/.gitignore", "generated/\n*.generated.py\n")
+            self.put(f"{repo}/src/code.py")
+            self.put(f"{repo}/generated/work.py")
+            self.put(f"{repo}/src/code.generated.py")
+        self.put("loose.py")
+        expected = {"loose.py", "first/src/code.py", "second/src/code.py"}
+        entries = self.call("list_dir", recursive=True, max_depth=4)["entries"]
+        self.assertEqual({row["path"] for row in entries if row["type"] == "file"}, expected)
+        for binary, tool, key in (("fd", "list_files", "files"), ("rg", "search_text", "matches")):
+            for engine, context in self.engines(binary):
+                with self.subTest(engine=engine), context:
+                    args = {"query": "needle"} if tool == "search_text" else {}
+                    self.assertEqual({row["path"] for row in self.call(tool, **args)[key]}, expected)
+                    self.assertEqual({row["path"] for row in self.call(tool, path="first/src", **args)[key]},
+                                     {"first/src/code.py"})
+        self.put("first/src/cr.txt", "prefix\rneedle\r")
+        matches = self.call("search_text", query="needle", path="first")["matches"]
+        self.assertEqual({row["path"] for row in matches}, {"first/src/code.py", "first/src/cr.txt"})
+
+    @unittest.skipUnless(shutil.which("git"), "git not installed")
     def test_exclusions_and_ignore_win_over_positive_globs(self):
         subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
         self.put("src/tracked.py")

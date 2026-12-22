@@ -402,6 +402,19 @@ def _fsync_directory(directory: Path) -> None:
         os.close(fd)
 
 
+def _header_path(line: str, prefix: str) -> str:
+    """A padded header could name either of two different files."""
+    path = line.removeprefix(prefix)
+    if not path or path != path.strip():
+        raise ToolFailure(
+            "PATCH_FAILED",
+            f"{prefix.rstrip()} requires a non-empty path without leading or trailing whitespace. "
+            "Use apply_changes for literal paths with surrounding whitespace.",
+            category="validation",
+        )
+    return path
+
+
 def parse_patch(patch: str) -> list[PatchOperation]:
     """Parse an enveloped patch into file operations, retaining ordered hunk anchors."""
     # split("\n") rather than splitlines(): a context line carrying a form feed
@@ -421,7 +434,7 @@ def parse_patch(patch: str) -> list[PatchOperation]:
             i += 1
             continue
         if line.startswith("*** Add File: "):
-            path = line.removeprefix("*** Add File: ").strip()
+            path = _header_path(line, "*** Add File: ")
             i += 1
             content_lines: list[str] = []
             while i < len(lines) - 1 and not lines[i].startswith("*** "):
@@ -432,16 +445,16 @@ def parse_patch(patch: str) -> list[PatchOperation]:
             operations.append(PatchOperation("add", path, add_content="\n".join(content_lines) + "\n"))
             continue
         if line.startswith("*** Delete File: "):
-            path = line.removeprefix("*** Delete File: ").strip()
+            path = _header_path(line, "*** Delete File: ")
             operations.append(PatchOperation("delete", path))
             i += 1
             continue
         if line.startswith("*** Update File: "):
-            path = line.removeprefix("*** Update File: ").strip()
+            path = _header_path(line, "*** Update File: ")
             i += 1
             move_to: str | None = None
             if i < len(lines) - 1 and lines[i].startswith("*** Move to: "):
-                move_to = lines[i].removeprefix("*** Move to: ").strip()
+                move_to = _header_path(lines[i], "*** Move to: ")
                 i += 1
             hunks: list[PatchHunk] = []
             current: list[str] = []
