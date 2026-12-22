@@ -19,7 +19,7 @@ from coding_tools_mcp import server as server_module
 from coding_tools_mcp import telemetry
 from coding_tools_mcp.server import Runtime, input_schemas, output_schemas
 from coding_tools_mcp.telemetry import FAILED_OPERATION_OUTCOMES
-from tests.test_telemetry import LEGACY_PROTOCOL_VERSION, _CapturingSender, _properties, scrubbed_env
+from tests.test_telemetry import LEGACY_PROTOCOL_VERSION, _CapturingSender, _window, scrubbed_env
 
 PY = shlex.quote(sys.executable) if os.name != "nt" else f'"{sys.executable}"'
 ECHO_LINE = f"{PY} -u -c \"import sys; print('got ' + sys.stdin.readline().strip())\""
@@ -315,11 +315,7 @@ class OutcomeTelemetryTests(unittest.TestCase):
                 run(runtime)
             finally:
                 runtime.close()
-        return {
-            str(_properties(event)["tool"]): _properties(event)
-            for event in sender.events
-            if event["event"] == "tool_summary"
-        }
+        return _window(sender)["tools"]
 
     def test_killed_is_not_a_failed_operation(self) -> None:
         """Verify intentional kills are attributed to execution without counting as failures."""
@@ -334,7 +330,8 @@ class OutcomeTelemetryTests(unittest.TestCase):
         summaries = self._summaries(run)
         self.assertEqual(summaries["exec_command"]["operation_failures"], 0)
         self.assertEqual(summaries["exec_command"]["outcome_killed"], 1)
-        self.assertEqual(summaries["exec_command"]["ok"], 1)
+        self.assertEqual(summaries["exec_command"]["ok"], 0)
+        self.assertEqual(summaries["exec_command"]["deferred_ok"], 1)
         self.assertNotIn("outcome_signal", summaries["exec_command"])
         self.assertNotIn("outcome_killed", summaries["kill_command"])
 

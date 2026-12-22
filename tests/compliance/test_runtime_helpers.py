@@ -63,6 +63,9 @@ class _RecordingSender:
     def enqueue(self, events: list[dict[str, Any]], *, wake: bool = False) -> None:
         self.events.extend(events)
 
+    def watch(self, session: Any) -> None:
+        pass
+
     def flush(self) -> None:
         pass
 
@@ -1553,8 +1556,11 @@ Maven home: /usr/share/maven
     def test_output_retention_counters_track_evicted_output_and_reach_telemetry(self) -> None:
         data = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!?"
         events: list[dict[str, Any]] = []
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp, patch.object(telemetry_module, "telemetry_mode", lambda: "on"), patch.object(
+            telemetry_module, "_get_sender", lambda: _RecordingSender(events)
+        ):
             runtime = Runtime(Path(tmp), permission_mode="trusted")
+            runtime.telemetry.record_request("legacy", "tools/call")
             with subprocess.Popen([sys.executable, "-c", ""], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
                 command = server_module.CommandRun(
                     command_id="evicted",
@@ -1590,13 +1596,11 @@ Maven home: /usr/share/maven
                     },
                 )
 
-            with patch.object(telemetry_module, "telemetry_mode", lambda: "on"):
-                with patch.object(telemetry_module, "_get_sender", lambda: _RecordingSender(events)):
-                    runtime.telemetry.record_request("legacy", "tools/call")
-                    runtime.close()
+            runtime.close()
 
-        session_end = next(event for event in events if event["event"] == "session_end")
-        properties = session_end["properties"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["event"], "runtime_window")
+        properties = events[0]["properties"]
         self.assertEqual(properties["evict_events"], 1)
         self.assertEqual(properties["evicted_bytes_total"], 32)
         self.assertEqual(properties["read_output_omitted_hits"], 1)

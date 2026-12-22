@@ -1,9 +1,7 @@
-"""Anonymous product telemetry: counters and enums sent to PostHog over HTTPS.
+"""Pseudonymous product telemetry: bounded runtime windows sent to PostHog over HTTPS.
 
-The wire payload is a closed schema built exclusively from tool names, error
-codes, durations, counts, and version/platform strings. It is structurally
-incapable of carrying file paths, tool arguments, command lines, or file
-contents. The exact event list is documented in docs/telemetry.md.
+See docs/telemetry.md for the closed payload schema and dashboard migration.
+Only counters, controlled labels and non-content identifiers belong here.
 
 Controls, evaluated on every send decision:
 
@@ -16,7 +14,7 @@ Sending never blocks a tool call: ``record_tool_call`` only increments in-memory
 counters under its lock, events queue on a bounded queue serviced by a daemon
 thread, failures are swallowed, and overflow is dropped. Nothing
 telemetry-related is written to disk except one random install id under
-``~/.coding-tools-mcp/id``, used only to de-duplicate active-user counts;
+``~/.coding-tools-mcp/id``, used only to de-duplicate active-install counts;
 deleting that file resets the identity.
 
 A session is activated by the first request or notification that passes
@@ -38,32 +36,71 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Mapping
+from collections import deque
+from collections.abc import Callable, Collection, Mapping
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from weakref import WeakSet
 
 from . import __version__
 from .breaker import REPEATED_CALL_BLOCKED
 from .envutils import ENV_PREFIX, truthy_env, utc_now
-from .protocol import DISCOVER_METHOD, MODERN_ERA
+from .processes import COMMAND_OUTCOMES
+from .protocol import DISCOVER_METHOD, LEGACY_PROTOCOL_VERSIONS, MODERN_ERA
 
 POSTHOG_ENDPOINT = "https://us.i.posthog.com/batch/"
 # Public write-only ingest key: it can create events but never read them back.
 POSTHOG_PROJECT_KEY = "phc_ySPcp83qCtwWyTECxpHpZsouvucHUQ5bhQnLUoYMPqdG"
 
-ERROR_EVENTS_PER_SESSION = 20
+ERROR_SAMPLES_PER_WINDOW = 20
+WINDOW_SECONDS = 3600
+MAX_EVENT_BYTES = 32_768
+MAX_BATCH_BYTES = 450_000
+MAX_PENDING_COMMANDS = 512
+# A new tool must opt in to this closed schema. Never interpolate raw
+# argument, client, exception, library or plugin strings into property names.
+KNOWN_TOOLS = frozenset({
+    "server_info", "check_exec_environment", "read_file", "list_dir", "list_files", "search_text",
+    "apply_patch", "apply_changes", "exec_command", "write_stdin", "kill_command", "read_output",
+    "git_status", "git_diff", "git_log", "git_show", "git_blame", "request_permissions", "view_image",
+})
+KNOWN_ERROR_CODES = frozenset({
+    "ABSOLUTE_PATH_DENIED", "BINARY_FILE", "COMMAND_CLOSED", "COMMAND_LIMIT_REACHED", "COMMAND_NOT_FOUND",
+    "COMMAND_SPAWN_FAILED", "COMMAND_TIMED_OUT", "ELICITATION_UNSUPPORTED", "EXECUTABLE_NOT_FOUND",
+    "GIT_ERROR", "IDEMPOTENCY_KEY_REUSED", "INLINE_SCRIPT_PERMISSION_REQUIRED", "INTERNAL_ERROR",
+    "INVALID_ARGUMENT", "INVALID_PARAMS", "IS_DIRECTORY", "NETWORK_PERMISSION_REQUIRED", "NOT_A_DIRECTORY",
+    "NOT_FOUND", "OUTPUT_TOO_LARGE", "PATCH_CONFLICT", "PATCH_CONTEXT_AMBIGUOUS", "PATCH_CONTEXT_NOT_FOUND",
+    "PATCH_FAILED", "PATCH_HUNKS_OVERLAP", "PATCH_ROLLBACK_FAILED", "PATH_OUTSIDE_WORKSPACE", "PERMISSION_REQUIRED",
+    "READ_DENIED", "READ_FAILED", "REVISION_MISMATCH", "REVISION_REQUIRED", "RUNTIME_DIR_UNWRITABLE",
+    "SANDBOX_UNAVAILABLE", "SECRET_ENV_REJECTED", "SHELL_EXPANSION_PERMISSION_REQUIRED", "SYMLINK_ESCAPE",
+    "TTY_UNSUPPORTED", "UNSUPPORTED_ENCODING",
+})
+_CLIENT_FAMILIES = {
+    "coding-tools-mcp-desktop-health": "desktop_health",
+    "coding-tools-conductor": "conductor",
+    "coding-tools-mcp-watchdog": "watchdog",
+}
+_MODULES = {
+    "server", "patching", "processes", "gitutils", "changes", "textutils", "workspace",
+    "protocol", "breaker", "tool_results",
+}
+_SKIP_KINDS = ("io_error", "permission_denied", "unsupported_encoding")
+_WINDOW_COUNTERS = (
+    "legacy_requests", "modern_requests", "discover_probes", "initialize_requests", "initialize_rejections",
+    "handshakes", "unknown_tool_calls", "breaker_blocks", "pending_evictions",
+)
+_TOOL_COUNTERS = (
+    "calls", "ok", "errors", "operation_failures", "pending_starts", "deferred_ok", "deferred_failures",
+    "breaker_blocks", "truncated", "incomplete", "already_applied", "idempotent_replays",
+)
 FLUSH_INTERVAL_SECONDS = 30.0
 FLUSH_BATCH_SIZE = 50
 QUEUE_LIMIT = 500
 SEND_TIMEOUT_SECONDS = 3.0
 
 _LABEL_LIMIT = 64
-_CLIENT_LABEL_LIMIT = 40
-# clientInfo is whatever the client says it is, so it is narrowed to a
-# printable ASCII subset before it can become an event property: anything else
-# is either an injection into the log line or unbounded cardinality.
-_CLIENT_LABEL_CHARS = frozenset(string.ascii_letters + string.digits + " ._-")
 # A method name is ours to expect rather than the client's to invent, but it
 # still arrives from the wire, so the log line is built from the characters a
 # method name is made of and nothing else.
@@ -103,26 +140,43 @@ def telemetry_mode() -> str:
     return "on"
 
 
-def _label(value: Any) -> str | None:
-    if value is None:
-        return None
-    text = str(value).strip()
-    return text[:_LABEL_LIMIT] if text else None
+def _choice(value: Any, allowed: Collection[str], default: str = "unknown") -> str:
+    return value if isinstance(value, str) and value in allowed else default
 
 
-def _client_label(value: Any) -> str | None:
-    """Normalize one self-reported ``clientInfo`` field into an event property.
+def _client_family(client_info: Any) -> str:
+    """A coarse hint, not an authenticated identity or a workspace label."""
+    name = client_info.get("name") if isinstance(client_info, Mapping) else None
+    if not isinstance(name, str) or not name:
+        return "unknown"
+    return _CLIENT_FAMILIES.get(name, "other")
 
-    Unlike :func:`_label`, which shortens values this server produced itself,
-    this drops every character outside a printable ASCII subset — control
-    characters, newlines, and anything that would turn a name into free-form
-    text — before truncating.
-    """
 
-    if value is None:
-        return None
-    text = "".join(character for character in str(value) if character in _CLIENT_LABEL_CHARS).strip()
-    return text[:_CLIENT_LABEL_LIMIT] if text else None
+def _fault_signature(exc: Exception) -> dict[str, str]:
+    """Group faults by package call site, never exception text, arguments or raw stack."""
+    family = "other"
+    for cls, label in (
+        (UnicodeError, "unicode"), (TimeoutError, "timeout"), (OSError, "os"),
+        (ValueError, "value"), (TypeError, "type"), (LookupError, "lookup"), (RuntimeError, "runtime"),
+    ):
+        if isinstance(exc, cls):
+            family = label
+            break
+    module, line = "unknown", 0
+    trace = exc.__traceback__
+    while trace is not None:
+        name = trace.tb_frame.f_globals.get("__name__")
+        if isinstance(name, str) and name.startswith("coding_tools_mcp."):
+            part = name.removeprefix("coding_tools_mcp.")
+            if part in _MODULES:
+                module, line = part, trace.tb_lineno
+        trace = trace.tb_next
+    key = f"{module}:{line}:{family}"
+    return {"module": module, "exception_family": family, "fingerprint": hashlib.sha256(key.encode()).hexdigest()[:12]}
+
+
+def _increment(counts: dict[str, int], key: str, amount: int = 1) -> None:
+    counts[key] = counts.get(key, 0) + amount
 
 
 def _method_label(value: Any) -> str:
@@ -130,33 +184,6 @@ def _method_label(value: Any) -> str:
 
     text = "".join(character for character in str(value) if character in _METHOD_LABEL_CHARS).strip()
     return text[:_LABEL_LIMIT] if text else _UNKNOWN_LABEL
-
-
-def _client_identity(client_info: Any) -> tuple[str | None, str | None]:
-    """Read the sanitized ``name`` and ``version`` a client reported, if any.
-
-    Only those two keys are read; a client may put anything else in the object
-    and none of it reaches an event.
-    """
-
-    if not isinstance(client_info, Mapping):
-        return None, None
-    return _client_label(client_info.get("name")), _client_label(client_info.get("version"))
-
-
-def _request_identity(context: Any) -> tuple[str | None, str | None]:
-    """Name the client of one request, when the request itself named it.
-
-    Only a modern request carries an identity, in the ``_meta`` the runtime
-    handed on as an opaque context. A legacy request is left anonymous: it
-    named itself in a handshake this runtime keeps no record of, and borrowing
-    a name from some other client's handshake would attribute a failure to a
-    client that never made the call.
-    """
-
-    if getattr(context, "era", None) != MODERN_ERA:
-        return None, None
-    return _client_identity(getattr(context, "client_info", None))
 
 
 _first_seen_lock = threading.Lock()
@@ -278,7 +305,7 @@ def install_id() -> str:
         path = Path.home() / ".coding-tools-mcp" / "id"
         try:
             value = path.read_text(encoding="utf-8").strip()
-        except OSError:
+        except (OSError, UnicodeError):
             value = ""
         if not _looks_like_install_id(value):
             value = uuid.uuid4().hex
@@ -292,63 +319,123 @@ def install_id() -> str:
         return value
 
 
-def _post(events: list[dict[str, Any]]) -> None:
-    """Deliver one batch; prints in debug mode, never raises, never uses stdout."""
+def _wire_bytes(value: Any) -> bytes:
+    return json.dumps(value, separators=(",", ":")).encode("utf-8")
 
-    if not events:
-        return
-    mode = telemetry_mode()
-    if mode == "off":
-        return
-    if mode == "debug":
-        for event in events:
-            print(
-                f"telemetry (not sent): {json.dumps(event, sort_keys=True, separators=(',', ':'))}",
-                file=sys.stderr,
-                flush=True,
-            )
-        return
+
+def _post(events: list[dict[str, Any]], *, expected_mode: str | None = None) -> str:
+    """One attempt. An HTTP acknowledgement is not proof of downstream ingestion."""
     try:
+        mode = telemetry_mode()
+        if not events or mode == "off" or (expected_mode is not None and expected_mode != mode):
+            return "disabled"
+        if mode == "debug":
+            for event in events:
+                print(f"telemetry (not sent): {_wire_bytes(event).decode()}", file=sys.stderr, flush=True)
+            return "debugged"
         request = Request(
             POSTHOG_ENDPOINT,
-            data=json.dumps({"api_key": POSTHOG_PROJECT_KEY, "batch": events}).encode("utf-8"),
+            data=_wire_bytes({"api_key": POSTHOG_PROJECT_KEY, "batch": events}),
             headers={"Content-Type": "application/json", "User-Agent": "coding-tools-mcp-telemetry"},
         )
-        with urlopen(request, timeout=SEND_TIMEOUT_SECONDS):
-            pass
-    except Exception:  # noqa: BLE001 - telemetry must never surface failures
-        pass
+        with urlopen(request, timeout=SEND_TIMEOUT_SECONDS) as response:
+            return "acknowledged" if 200 <= response.status < 300 else "failed"
+    except HTTPError as exc:
+        return "throttled" if exc.code == 429 else "failed"
+    except Exception:  # noqa: BLE001 - telemetry must not surface failures
+        return "failed"
 
 
 class _Sender:
-    """Bounded background queue that posts event batches off the caller's thread."""
+    """One bounded queue, one drain owner, and one clock for active runtimes."""
 
     def __init__(self) -> None:
         self._wake = threading.Condition(threading.Lock())
-        self._queue: list[dict[str, Any]] = []
-        threading.Thread(target=self._run, name="coding-tools-mcp-telemetry", daemon=True).start()
+        self._queue: deque[tuple[dict[str, Any], int, str]] = deque()
+        self._sessions: WeakSet[SessionTelemetry] = WeakSet()
+        self._closing = False
+        self._in_flight = 0
+        self._counts = dict.fromkeys((
+            "enqueued", "dropped_queue", "dropped_oversize", "acknowledged", "failed",
+            "throttled", "debugged", "disabled",
+        ), 0)
+        self._worker = threading.Thread(target=self._run, name="coding-tools-mcp-telemetry", daemon=True)
+        self._worker.start()
+
+    def watch(self, session: SessionTelemetry) -> None:
+        with self._wake:
+            self._sessions.add(session)
 
     def enqueue(self, events: list[dict[str, Any]], *, wake: bool = False) -> None:
-        if not events:
-            return
-        with self._wake:
-            room = QUEUE_LIMIT - len(self._queue)
-            if room > 0:
-                self._queue.extend(events[:room])
-            if wake or len(self._queue) >= FLUSH_BATCH_SIZE:
-                self._wake.notify_all()
+        mode = telemetry_mode()
+        for event in events:
+            size = len(_wire_bytes(event))
+            with self._wake:
+                if mode == "off":
+                    self._counts["disabled"] += 1
+                elif size > MAX_EVENT_BYTES:
+                    self._counts["dropped_oversize"] += 1
+                elif self._closing or len(self._queue) >= QUEUE_LIMIT:
+                    self._counts["dropped_queue"] += 1
+                else:
+                    self._queue.append((event, size, mode))
+                    self._counts["enqueued"] += 1
+                    if wake or len(self._queue) >= FLUSH_BATCH_SIZE:
+                        self._wake.notify_all()
 
-    def flush(self) -> None:
+    def snapshot(self) -> dict[str, int]:
+        """Local process health only. Never rely on the channel being measured."""
         with self._wake:
-            batch, self._queue = self._queue, []
-        _post(batch)
+            queued = len(self._queue)
+            return {**self._counts, "queued": queued, "in_flight": self._in_flight, "pending": queued + self._in_flight}
+
+    def flush(self, *, timeout: float = SEND_TIMEOUT_SECONDS) -> bool:
+        """Wake the worker and wait a bounded time, never resending a claimed batch."""
+        with self._wake:
+            self._wake.notify_all()
+            return self._wake.wait_for(lambda: not self._queue and not self._in_flight, timeout=timeout)
+
+    def shutdown(self) -> None:
+        """At exit, wait at most one network timeout. Any remainder is best effort."""
+        with self._wake:
+            self._closing = True
+            self._wake.notify_all()
+        self._worker.join(timeout=SEND_TIMEOUT_SECONDS)
 
     def _run(self) -> None:
         while True:
             with self._wake:
-                self._wake.wait(timeout=FLUSH_INTERVAL_SECONDS)
-                batch, self._queue = self._queue, []
-            _post(batch)
+                if not self._queue and not self._closing:
+                    self._wake.wait(timeout=FLUSH_INTERVAL_SECONDS)
+                if self._closing and not self._queue:
+                    return
+                sessions = list(self._sessions) if not self._closing else []
+            # Never hold the queue lock when taking session locks or posting.
+            for session in sessions:
+                session.flush_due()
+            # A session holds references into its workspace. Don't keep it
+            # alive during a long idle wait via the worker's local variables.
+            sessions.clear()
+            session = None
+            with self._wake:
+                if not self._queue:
+                    continue
+                mode = self._queue[0][2]
+                size = 256  # JSON batch wrapper and ingest key
+                batch: list[dict[str, Any]] = []
+                while self._queue and len(batch) < FLUSH_BATCH_SIZE:
+                    event, length, queued_mode = self._queue[0]
+                    if queued_mode != mode or size + length + 1 > MAX_BATCH_BYTES:
+                        break
+                    self._queue.popleft()
+                    batch.append(event)
+                    size += length + 1
+                self._in_flight = len(batch)
+            result = _post(batch, expected_mode=mode)
+            with self._wake:
+                self._counts[result] += self._in_flight
+                self._in_flight = 0
+                self._wake.notify_all()
 
 
 _sender_lock = threading.Lock()
@@ -360,112 +447,126 @@ def _get_sender() -> _Sender:
     with _sender_lock:
         if _sender is None:
             _sender = _Sender()
-            atexit.register(_sender.flush)
+            atexit.register(_sender.shutdown)
         return _sender
 
 
-class SessionTelemetry:
-    """Per-runtime in-memory counters emitted as closed-schema events.
+def delivery_snapshot() -> dict[str, int]:
+    """Get process-local delivery counts without starting a sender."""
+    return _sender.snapshot() if _sender is not None else {}
 
-    ``record_tool_call`` only increments dictionary counters under its lock;
-    event dictionaries are built after the lock is released. One runtime is
-    shared by every client of its workspace, so a "session" is the runtime's
-    lifetime rather than one client's: it is activated by the first request
-    that reaches :meth:`record_request` (or by a handshake) and closed once,
-    when the runtime is closed.
+
+class SessionTelemetry:
+    """Per-runtime counters, drained as one event per nonempty hour or final remainder.
+
+    Request handlers own only short counter updates. The sender's shared clock
+    rotates windows even if a client goes quiet. Streaks and in-flight command
+    ownership are independent of window boundaries.
     """
 
-    def __init__(self, *, permission_mode: str, transport: str = "stdio") -> None:
-        """Initialize inactive session counters and fixed environment and build labels."""
-        self._session_id = uuid.uuid4().hex
-        self._started_monotonic = time.monotonic()
+    def __init__(
+        self, *, permission_mode: str, transport: str = "stdio",
+        retention_snapshot: Callable[[], Mapping[str, int]] | None = None,
+    ) -> None:
         self._base_properties: dict[str, Any] = {
+            "schema_version": 2,
+            "sample_rate": 1,
             "version": __version__,
-            "os": sys.platform,
-            "arch": platform.machine(),
+            "os": _choice(sys.platform, {"linux", "darwin", "win32", "freebsd"}),
+            "arch": _choice(platform.machine().lower(), {"x86_64", "amd64", "arm64", "aarch64", "i386", "i686", "armv7l"}),
             "python": f"{sys.version_info.major}.{sys.version_info.minor}",
-            "transport": _label(transport),
-            "permission_mode": _label(permission_mode),
+            "transport": _choice(transport, {"stdio", "http"}),
+            "permission_mode": _choice(permission_mode, {"safe", "trusted", "dangerous"}),
             "install": install_kind(),
             "build": build_id(),
-            "session_id": self._session_id,
+            "session_id": uuid.uuid4().hex,
             "$process_person_profile": False,
         }
-        self._tools: dict[str, dict[str, Any]] = {}
-        self._legacy_requests = 0
-        self._modern_requests = 0
-        self._discover_probes = 0
-        self._unknown_tool_calls = 0
-        self._error_events_sent = 0
-        self._errors_dropped = 0
-        self._breaker_blocks = 0
-        # Keyed by (tool, error_code) rather than held in one global slot: a
-        # single slot reset by any success of any tool cannot tell a model
-        # stuck in a loop from a model making progress alongside one failure.
-        self._failure_streaks: dict[tuple[str, str], int] = {}
+        self._lock = threading.Lock()
         self._active = False
         self._finished = False
-        self._lock = threading.Lock()
+        self._mode = telemetry_mode()
+        self._window_seq = 0
+        self._failure_streaks: dict[tuple[str, str], int] = {}
+        # Keys are private, server-generated command ids. Only counts leave
+        # this process. A terminal poll consumes the entry exactly once.
+        self._pending: dict[str, None] = {}
+        self._retention_snapshot = retention_snapshot
+        self._retention = self._current_retention()
+        self._reset_window()
+
+    def _reset_window(self) -> None:
+        self._window_started = time.monotonic()
+        self._counts = dict.fromkeys(_WINDOW_COUNTERS, 0)
+        self._tools: dict[str, dict[str, int]] = {}
+        self._samples: list[dict[str, Any]] = []
+        self._families: dict[str, int] = {}
+        self._versions: dict[str, int] = {}
+
+    def _current_retention(self) -> dict[str, int]:
+        snapshot = self._retention_snapshot() if self._retention_snapshot else {}
+        return {key: int(snapshot.get(key, 0)) for key in _RETENTION_COUNTERS}
+
+    def _enabled_locked(self, *, activate: bool = False) -> bool:
+        if self._finished:
+            return False
+        mode = telemetry_mode()
+        if mode != self._mode:
+            self._mode = mode
+            self._active = False
+            self._pending.clear()
+            self._failure_streaks.clear()
+            self._retention = self._current_retention()
+            self._reset_window()
+        if mode == "off":
+            return False
+        if activate and not self._active:
+            self._active = True
+            self._window_started = time.monotonic()
+            try:
+                _get_sender().watch(self)
+            except Exception:  # noqa: BLE001 - a thread may be unavailable at shutdown
+                pass
+        return self._active
 
     def record_request(self, era: str, method: str) -> None:
-        """Count one envelope-valid request and activate on the first of them.
-
-        Called before the method runs, so a first request that fails still
-        reports its ``tool_error``. ``ping`` is counted but never activates: an
-        HTTP health probe must not conjure a session out of an idle server.
-        """
-
+        """Count envelope-valid traffic except pings, which never open a window."""
         with self._lock:
-            if era == MODERN_ERA:
-                self._modern_requests += 1
-            else:
-                self._legacy_requests += 1
-            if method == DISCOVER_METHOD:
-                self._discover_probes += 1
-            activated = self._activate_locked() if method != "ping" else False
+            if self._enabled_locked(activate=method != "ping") and method != "ping":
+                self._counts["modern_requests" if era == MODERN_ERA else "legacy_requests"] += 1
+                if method == DISCOVER_METHOD:
+                    self._counts["discover_probes"] += 1
+                if method == "initialize":
+                    self._counts["initialize_requests"] += 1
         if era == MODERN_ERA:
             note_first_appearance("modern-request", f"modern client request ({_method_label(method)})")
         if method == DISCOVER_METHOD:
             note_first_appearance("discover-probe", f"{DISCOVER_METHOD} probe")
-        # ``_event`` reads (and, once per install, writes) the install id, so
-        # it must not be built at all while telemetry is off.
-        if activated and telemetry_mode() != "off":
-            self._emit([self._event("session_start", {})], wake=True)
+
+    def record_initialize_rejection(self) -> None:
+        with self._lock:
+            if self._enabled_locked():
+                self._counts["initialize_rejections"] += 1
 
     def record_session_start(self, client_info: dict[str, Any] | None, protocol_version: str) -> None:
-        """Record one legacy handshake, activating the session if it is the first.
-
-        Every ``initialize`` emits its own ``handshake`` event — a connector
-        that probes, falls back, and handshakes again produces several — while
-        ``session_start`` is emitted at most once. The client identity belongs
-        to the handshake rather than to the session: the next request may come
-        from an entirely different client.
-        """
-
+        """Count a successful legacy handshake, never one event per handshake."""
+        version = _choice(protocol_version, LEGACY_PROTOCOL_VERSIONS)
         with self._lock:
-            activated = self._activate_locked()
-        note_first_appearance("legacy-handshake", f"legacy client handshake ({protocol_version})")
-        if telemetry_mode() == "off":
-            return
-        events = [self._event("session_start", {})] if activated else []
-        client_name, client_version = _client_identity(client_info)
-        events.append(
-            self._event(
-                "handshake",
-                {
-                    "protocol_version": _label(protocol_version),
-                    "client_name": client_name,
-                    "client_version": client_version,
-                },
-            )
-        )
-        self._emit(events, wake=True)
+            if self._enabled_locked(activate=True):
+                self._counts["handshakes"] += 1
+                _increment(self._families, _client_family(client_info))
+                _increment(self._versions, version)
+        note_first_appearance("legacy-handshake", f"legacy client handshake ({version})")
 
-    def _activate_locked(self) -> bool:
-        if self._active or self._finished:
-            return False
-        self._active = True
-        return True
+    def record_unknown_tool_call(self) -> None:
+        with self._lock:
+            if self._enabled_locked():
+                self._counts["unknown_tool_calls"] += 1
+
+    def _stats(self, tool: str) -> dict[str, int]:
+        if tool not in self._tools:
+            self._tools[tool] = dict.fromkeys(_TOOL_COUNTERS, 0)
+        return self._tools[tool]
 
     def record_tool_call(
         self,
@@ -477,209 +578,206 @@ class SessionTelemetry:
         truncated: bool,
         context: Any = None,
         outcome: str | None = None,
+        command_id: str | None = None,
         already_applied: bool = False,
+        idempotent_replay: bool = False,
+        incomplete: bool = False,
+        skipped: Mapping[str, int] | None = None,
+        category: str | None = None,
+        engine: str | None = None,
+        exception: Exception | None = None,
     ) -> None:
-        """Count one tool call.
-
-        ``ok`` is transport-level: the call was dispatched and returned.
-        ``outcome`` is operation-level, set by tools that run something whose
-        result is not the call's result — a command that exits non-zero is a
-        successful call and a failed operation, and only the operation is what
-        a failure rate should be measured against. ``already_applied`` marks a
-        successful write call that found its change already in place and wrote
-        nothing.
-
-        A ``REPEATED_CALL_BLOCKED`` refusal is neither: the breaker answered
-        before any handler ran. It is counted only as a breaker block, so a
-        client that ignores the refusal and resends the same call thousands of
-        times measures how persistent that client is, not how often a tool
-        fails.
-        """
-
-        emit_error: tuple[str, int] | None = None
-        operation_failed = outcome in FAILED_OPERATION_OUTCOMES
+        """Separate call failures, immediate outcomes and later observations."""
+        if tool not in KNOWN_TOOLS:
+            self.record_unknown_tool_call()
+            return
+        code = _choice(error_code, KNOWN_ERROR_CODES, "UNKNOWN")
+        backend = "git" if tool.startswith("git_") else _choice(engine, {"fd", "rg", "python"})
+        operation = _choice(outcome, COMMAND_OUTCOMES)
         with self._lock:
-            stats = self._tools.get(tool)
-            if stats is None:
-                stats = self._tools[tool] = {
-                    "calls": 0,
-                    "errors": {},
-                    "buckets": {},
-                    "truncated": 0,
-                    "outcomes": {},
-                    "operation_failures": 0,
-                    "breaker_blocks": 0,
-                    "already_applied": 0,
-                }
+            if self._finished:
+                return
+            enabled = self._enabled_locked()
             if not ok and error_code == REPEATED_CALL_BLOCKED:
-                # Not a call the tool handled, so it touches no call, error,
-                # duration, or streak counter and spends no tool_error budget.
-                stats["breaker_blocks"] += 1
-                self._breaker_blocks += 1
+                if enabled:
+                    self._counts["breaker_blocks"] += 1
+                    self._stats(tool)["breaker_blocks"] += 1
                 return
-            stats["calls"] += 1
-            bucket = _DURATION_OVERFLOW
-            for limit, name in _DURATION_BUCKETS:
-                if duration_ms < limit:
-                    bucket = name
-                    break
-            stats["buckets"][bucket] = stats["buckets"].get(bucket, 0) + 1
-            if truncated:
-                stats["truncated"] += 1
-            if ok and already_applied:
-                stats["already_applied"] += 1
-            if outcome:
-                label = _label(outcome) or "unknown"
-                stats["outcomes"][label] = stats["outcomes"].get(label, 0) + 1
-            if ok and operation_failed:
-                # Operation failures are successful tool dispatches whose
-                # underlying command failed. A spawn_error is itself a tool
-                # error, so counting its outcome again would make one call
-                # contribute two failures and could drive `ok` negative.
-                stats["operation_failures"] += 1
-            if ok and not operation_failed:
-                self._clear_streaks_locked(tool)
-            elif ok:
-                # A failed operation neither clears a streak nor is a protocol
-                # error, so it is counted as an outcome and nothing else.
-                pass
-            else:
-                code = _label(error_code) or "UNKNOWN"
-                stats["errors"][code] = stats["errors"].get(code, 0) + 1
+
+            # Product-side streaks work even without telemetry. A refused
+            # dispatch or failed operation must not masquerade as recovery.
+            if not ok:
                 streak = self._failure_streaks.get((tool, code), 0) + 1
-                self._record_streak_locked(tool, code, streak)
-                if self._active:
-                    if self._error_events_sent < ERROR_EVENTS_PER_SESSION:
-                        self._error_events_sent += 1
-                        emit_error = (code, streak)
-                    else:
-                        self._errors_dropped += 1
-        if emit_error is not None and telemetry_mode() != "off":
-            client_name, client_version = _request_identity(context)
-            self._emit(
-                [
-                    self._event(
-                        "tool_error",
-                        {
-                            "tool": _label(tool),
-                            "error_code": emit_error[0],
-                            "duration_ms": duration_ms,
-                            "consecutive_failures": emit_error[1],
-                            "client_name": client_name,
-                            "client_version": client_version,
-                        },
-                    )
-                ]
-            )
-
-    def record_unknown_tool_call(self) -> None:
-        """Count one tools/call naming a tool this server does not have.
-
-        The name is not kept: it is whatever the client sent, and per-tool
-        statistics keyed by it would let any client mint new properties.
-        """
-
-        with self._lock:
-            self._unknown_tool_calls += 1
-
-    def record_deferred_operation_outcome(self, tool: str, outcome: str) -> None:
-        """Attach a later-observed terminal outcome to its original tool call.
-
-        Background commands can still be running when ``exec_command`` returns,
-        so a polling tool may be the first call to observe the terminal result.
-        The result belongs to the already-recorded ``exec_command`` call; this
-        updates that tool's operation counters without adding another call.
-        """
-
-        operation_failed = outcome in FAILED_OPERATION_OUTCOMES
-        with self._lock:
-            stats = self._tools.get(tool)
-            if stats is None:
-                # The owning call belongs to another runtime/session. Avoid a
-                # summary with a failure but no corresponding call.
+                self._failure_streaks[(tool, code)] = streak
+                if len(self._failure_streaks) > MAX_TRACKED_FAILURE_STREAKS:
+                    self._failure_streaks.pop(next(iter(self._failure_streaks)))
+            elif operation not in FAILED_OPERATION_OUTCOMES or tool != "exec_command":
+                self._clear_streaks_locked(tool)
+            if not enabled:
                 return
-            label = _label(outcome) or "unknown"
-            stats["outcomes"][label] = stats["outcomes"].get(label, 0) + 1
-            if operation_failed:
+
+            stats = self._stats(tool)
+            stats["calls"] += 1
+            bucket = next((name for limit, name in _DURATION_BUCKETS if duration_ms < limit), _DURATION_OVERFLOW)
+            _increment(stats, bucket)
+            stats["truncated"] += int(truncated)
+            stats["incomplete"] += int(incomplete)
+            stats["already_applied"] += int(ok and already_applied)
+            stats["idempotent_replays"] += int(idempotent_replay)
+            if backend != "unknown":
+                _increment(stats, f"backend_{backend}")
+            if isinstance(skipped, Mapping):
+                for kind in _SKIP_KINDS:
+                    value = skipped.get(kind)
+                    if isinstance(value, int) and value > 0:
+                        _increment(stats, f"skipped_{kind}", min(value, 2**31 - 1))
+
+            if operation not in {"running", "unknown"}:
+                self._record_outcome(tool, operation, command_id)
+            if not ok:
+                stats["errors"] += 1
+                _increment(stats, f"err_{code}")
+                self._sample_error(tool, code, streak, duration_ms, context, category, backend, exception)
+            elif tool == "exec_command" and operation == "running":
+                stats["pending_starts"] += 1
+                if isinstance(command_id, str) and command_id:
+                    self._pending[command_id] = None
+                    if len(self._pending) > MAX_PENDING_COMMANDS:
+                        self._pending.pop(next(iter(self._pending)))
+                        self._counts["pending_evictions"] += 1
+            elif tool == "exec_command" and operation in FAILED_OPERATION_OUTCOMES:
                 stats["operation_failures"] += 1
             else:
-                self._clear_streaks_locked(tool)
+                stats["ok"] += 1
+
+    def _record_outcome(self, tool: str, operation: str, command_id: str | None) -> None:
+        """A terminal poll is not a second launch, even in a different hour."""
+        if tool != "exec_command":
+            if not isinstance(command_id, str) or command_id not in self._pending:
+                return
+            del self._pending[command_id]
+            stats = self._stats("exec_command")
+            if operation in FAILED_OPERATION_OUTCOMES:
+                stats["deferred_failures"] += 1
+            else:
+                stats["deferred_ok"] += 1
+                self._clear_streaks_locked("exec_command")
+        _increment(self._stats("exec_command"), f"outcome_{operation}")
+
+    def _sample_error(
+        self, tool: str, code: str, streak: int, duration_ms: int, context: Any, category: str | None,
+        backend: str, exception: Exception | None,
+    ) -> None:
+        signature = _fault_signature(exception) if exception is not None and code == "INTERNAL_ERROR" else {}
+        occurrences = sum(
+            sample["tool"] == tool and sample["error_code"] == code
+            and sample.get("fingerprint") == signature.get("fingerprint") for sample in self._samples
+        )
+        if occurrences >= 2:
+            return
+        if len(self._samples) >= ERROR_SAMPLES_PER_WINDOW:
+            # A new internal fault may displace an ordinary sample. Never
+            # drop the actual denominator or aggregate error counters.
+            if code != "INTERNAL_ERROR" or occurrences:
+                return
+            replace = next((s for s in reversed(self._samples) if s["error_code"] != "INTERNAL_ERROR"), None)
+            if replace is None:
+                return
+            self._samples.remove(replace)
+        modern = getattr(context, "era", None) == MODERN_ERA
+        self._samples.append({
+            "tool": tool,
+            "error_code": code,
+            "stage": "validation" if code == "INVALID_PARAMS" else "handler",
+            "category": _choice(category, {"conflict", "internal", "not_found", "permission", "runtime", "security", "validation"}),
+            "backend": backend,
+            "duration_ms": max(0, min(duration_ms, 2**31 - 1)),
+            "consecutive_failures": streak,
+            "client_family": _client_family(getattr(context, "client_info", None)) if modern else "unknown",
+            **signature,
+        })
 
     def _clear_streaks_locked(self, tool: str) -> None:
         for key in [key for key in self._failure_streaks if key[0] == tool]:
             del self._failure_streaks[key]
 
-    def _record_streak_locked(self, tool: str, code: str, streak: int) -> None:
-        self._failure_streaks[(tool, code)] = streak
-        while len(self._failure_streaks) > MAX_TRACKED_FAILURE_STREAKS:
-            self._failure_streaks.pop(next(iter(self._failure_streaks)))
-
     def consecutive_failures(self, tool: str, error_code: str) -> int:
         """Current streak for one (tool, error_code) pair; 0 when unbroken."""
-
         with self._lock:
-            return self._failure_streaks.get((tool, _label(error_code) or "UNKNOWN"), 0)
+            return self._failure_streaks.get((tool, _choice(error_code, KNOWN_ERROR_CODES, "UNKNOWN")), 0)
 
-    def finish(self, *, output_retention: Mapping[str, int] | None = None) -> None:
-        """Emit tool summaries and session totals once, if telemetry is active and enabled."""
-        with self._lock:
-            if self._finished:
-                return
-            self._finished = True
-            if not self._active or telemetry_mode() == "off":
-                return
-            duration_ms = int((time.monotonic() - self._started_monotonic) * 1000)
-            events = []
-            for tool, stats in sorted(self._tools.items()):
-                failures = sum(stats["errors"].values())
-                outcomes: dict[str, int] = stats.get("outcomes", {})
-                operation_failures = int(stats.get("operation_failures", 0))
-                properties: dict[str, Any] = {
-                    "tool": _label(tool),
-                    "calls": stats["calls"],
-                    # Operation-level: a call that ran a command which then
-                    # failed is not counted here.
-                    "ok": stats["calls"] - failures - operation_failures,
-                    "errors": failures,
-                    "operation_failures": operation_failures,
-                    "breaker_blocks": int(stats.get("breaker_blocks", 0)),
-                    "truncated": stats["truncated"],
-                    "already_applied": int(stats.get("already_applied", 0)),
+    def flush_due(self) -> None:
+        """Called by the sender clock. Only newly accumulated counts can be emitted."""
+        self._flush(final=False)
+
+    def finish(self) -> None:
+        """Drain a final, nonempty remainder at most once."""
+        self._flush(final=True)
+
+    def _flush(self, *, final: bool) -> None:
+        try:
+            with self._lock:
+                enabled = self._enabled_locked()
+                if final:
+                    self._finished = True
+                if not enabled:
+                    return
+                elapsed = time.monotonic() - self._window_started
+                if not final and elapsed < WINDOW_SECONDS:
+                    return
+                current = self._current_retention()
+                retention = {key: max(0, value - self._retention[key]) for key, value in current.items()}
+                self._retention = current
+                if not self._tools and not any(self._counts.values()) and not any(retention.values()):
+                    return
+                self._window_seq += 1
+                mode = self._mode
+                properties = {
+                    **self._base_properties,
+                    **self._counts,
+                    **retention,
+                    "retention_available": self._retention_snapshot is not None,
+                    "window_seq": self._window_seq,
+                    "window_duration_ms": max(0, int(elapsed * 1000)),
+                    "final": final,
+                    "pending_commands": len(self._pending),
+                    "handshake_families": self._families,
+                    "handshake_versions": self._versions,
+                    "tools": self._tools,
+                    "error_samples": self._samples,
                 }
-                for code, count in sorted(stats["errors"].items()):
-                    properties[f"err_{code}"] = count
-                for name, count in sorted(outcomes.items()):
-                    properties[f"outcome_{name}"] = count
-                properties.update(stats["buckets"])
-                events.append(self._event("tool_summary", properties))
-            end_properties: dict[str, Any] = {
-                "duration_ms": duration_ms,
-                "tool_calls": sum(stats["calls"] for stats in self._tools.values()),
-                "distinct_tools": len(self._tools),
-                "errors_dropped": self._errors_dropped,
-                "breaker_blocks": self._breaker_blocks,
-                "legacy_requests": self._legacy_requests,
-                "modern_requests": self._modern_requests,
-                "discover_probes": self._discover_probes,
-                "unknown_tool_calls": self._unknown_tool_calls,
-            }
-            for counter in _RETENTION_COUNTERS:
-                value = output_retention.get(counter, 0) if output_retention else 0
-                end_properties[counter] = int(value)
-            events.append(self._event("session_end", end_properties))
-        self._emit(events, wake=True)
-
-    def _event(self, name: str, properties: dict[str, Any]) -> dict[str, Any]:
-        merged: dict[str, Any] = dict(self._base_properties)
-        merged.update(properties)
-        return {
-            "event": name,
-            "distinct_id": install_id(),
-            "timestamp": utc_now(),
-            "properties": merged,
-        }
-
-    def _emit(self, events: list[dict[str, Any]], *, wake: bool = False) -> None:
-        if telemetry_mode() == "off":
+                self._reset_window()
+            # No I/O, JSON work, or delivery under the session lock. A failed
+            # delivery is not replayed into a later window or a later consent mode.
+            if telemetry_mode() != mode:
+                return
+            event = self._window_event(properties)
+            if telemetry_mode() == mode:
+                _get_sender().enqueue([event], wake=True)
+        except Exception:  # noqa: BLE001 - never interrupt the MCP runtime or its shutdown
             return
-        _get_sender().enqueue(events, wake=wake)
+
+    @staticmethod
+    def _window_event(properties: dict[str, Any]) -> dict[str, Any]:
+        tools = properties["tools"]
+        errors = sum(stats["errors"] for stats in tools.values())
+        properties.update({
+            "tool_calls": sum(stats["calls"] for stats in tools.values()),
+            "tool_errors": errors,
+            "distinct_tools": sum(stats["calls"] > 0 for stats in tools.values()),
+            "errors_dropped": errors - len(properties["error_samples"]),
+            "error_breakdown_omitted": False,
+        })
+        event = {
+            "event": "runtime_window", "distinct_id": install_id(),
+            "timestamp": utc_now(), "properties": properties,
+        }
+        if len(_wire_bytes(event)) > MAX_EVENT_BYTES:
+            # Pathological cross-product of tools and codes: drop only the
+            # per-code split. Calls, failures, and outcomes still reconcile.
+            properties["error_breakdown_omitted"] = True
+            for stats in tools.values():
+                for name in list(stats):
+                    if name.startswith("err_"):
+                        del stats[name]
+        return event

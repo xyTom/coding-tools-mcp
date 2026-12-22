@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 from coding_tools_mcp import telemetry
 from coding_tools_mcp.protocol import dispatch_rpc
 from coding_tools_mcp.server import Runtime
-from coding_tools_mcp.telemetry import ERROR_EVENTS_PER_SESSION, SessionTelemetry
+from coding_tools_mcp.telemetry import ERROR_SAMPLES_PER_WINDOW, SessionTelemetry
 
 _ENV_KEYS = ("CODING_TOOLS_MCP_TELEMETRY", "DO_NOT_TRACK", "CI")
 
@@ -41,6 +41,9 @@ class _CapturingSender:
 
     def enqueue(self, events: list[dict[str, object]], *, wake: bool = False) -> None:
         self.events.extend(events)
+
+    def watch(self, session: SessionTelemetry) -> None:
+        pass
 
     def flush(self) -> None:
         pass
@@ -84,11 +87,9 @@ def _modern_request(
     return dispatch_rpc(runtime, {"jsonrpc": "2.0", "id": 7, "method": method, "params": body})
 
 
-def _events_by_name(sender: _CapturingSender) -> dict[str, list[dict[str, object]]]:
-    grouped: dict[str, list[dict[str, object]]] = {}
-    for event in sender.events:
-        grouped.setdefault(str(event["event"]), []).append(event)
-    return grouped
+def _window(sender: _CapturingSender) -> dict:
+    assert len(sender.events) == 1 and sender.events[0]["event"] == "runtime_window", sender.events
+    return _properties(sender.events[0])
 
 
 def _properties(event: dict[str, object]) -> dict[str, object]:
@@ -163,7 +164,7 @@ class OffMeansOffTests(unittest.TestCase):
     def test_post_sends_nothing_when_disabled(self) -> None:
         with scrubbed_env(CODING_TOOLS_MCP_TELEMETRY="off"):
             with patch.object(telemetry, "urlopen", Mock()) as opener:
-                telemetry._post([{"event": "session_start"}])
+                telemetry._post([{"event": "runtime_window"}])
             opener.assert_not_called()
 
     def test_debug_mode_prints_to_stderr_and_does_not_send(self) -> None:
@@ -171,11 +172,11 @@ class OffMeansOffTests(unittest.TestCase):
             stderr = io.StringIO()
             with patch.object(telemetry, "urlopen", Mock()) as opener:
                 with contextlib.redirect_stderr(stderr):
-                    telemetry._post([{"event": "session_start", "properties": {}}])
+                    telemetry._post([{"event": "runtime_window", "properties": {}}])
             opener.assert_not_called()
         output = stderr.getvalue()
         self.assertIn("telemetry (not sent):", output)
-        self.assertIn("session_start", output)
+        self.assertIn("runtime_window", output)
 
 
 def _run_probe_session() -> _CapturingSender:
@@ -204,44 +205,24 @@ class SessionEventTests(unittest.TestCase):
 
     def test_session_events_carry_the_closed_schema(self) -> None:
         sender = _run_probe_session()
-        by_name = _events_by_name(sender)
-        self.assertEqual(len(by_name["session_start"]), 1)
-        self.assertEqual(len(by_name["handshake"]), 1)
-        self.assertEqual(len(by_name["session_end"]), 1)
-        self.assertEqual(len(by_name["tool_error"]), 2)
-
-        properties = _properties(by_name["session_start"][0])
-        self.assertEqual(properties["$process_person_profile"], False)
-        self.assertEqual(properties["transport"], "stdio")
-        self.assertEqual(properties["permission_mode"], "safe")
-        # One runtime serves every client of the workspace, so only the
-        # handshake and the request that failed name a client at all.
-        for event in sender.events:
-            if event["event"] in {"handshake", "tool_error"}:
-                continue
-            with self.subTest(event=event["event"]):
-                aggregate = _properties(event)
-                for field in ("client_name", "client_version", "protocol_version"):
-                    self.assertNotIn(field, aggregate)
-
-        handshake = _properties(by_name["handshake"][0])
-        self.assertEqual(handshake["client_name"], "clientinfo-probe")
-        self.assertEqual(handshake["client_version"], "9.9.9")
-        self.assertEqual(handshake["protocol_version"], LEGACY_PROTOCOL_VERSION)
-
-        errors = by_name["tool_error"]
-        first = _properties(errors[0])
-        second = _properties(errors[1])
+        end = _window(sender)
+        self.assertEqual(end["schema_version"], 2)
+        self.assertEqual(end["sample_rate"], 1)
+        self.assertEqual(end["$process_person_profile"], False)
+        self.assertEqual(end["transport"], "stdio")
+        self.assertEqual(end["permission_mode"], "safe")
+        self.assertEqual(end["handshake_families"], {"other": 1})
+        self.assertEqual(end["handshake_versions"], {LEGACY_PROTOCOL_VERSION: 1})
+        for key in ("client_name", "client_version", "protocol_version"):
+            self.assertNotIn(key, json.dumps(end))
+        first, second = end["error_samples"]
         self.assertEqual(first["tool"], "read_file")
         self.assertEqual(first["error_code"], "NOT_FOUND")
         self.assertEqual(first["consecutive_failures"], 1)
         self.assertEqual(second["consecutive_failures"], 2)
-        # The failing calls were made straight against the runtime, so they
-        # carry no request context and therefore no client identity.
-        self.assertIsNone(first["client_name"])
-        self.assertIsNone(first["client_version"])
-
-        summaries = {str(_properties(event)["tool"]): _properties(event) for event in by_name["tool_summary"]}
+        # A previous handshake does not identify the caller of a subsequent request.
+        self.assertEqual(first["client_family"], "unknown")
+        summaries = end["tools"]
         self.assertEqual(summaries["read_file"]["calls"], 2)
         self.assertEqual(summaries["read_file"]["ok"], 0)
         self.assertEqual(summaries["read_file"]["err_NOT_FOUND"], 2)
@@ -249,7 +230,6 @@ class SessionEventTests(unittest.TestCase):
         self.assertEqual(summaries["check_exec_environment"]["ok"], 1)
         self.assertNotIn("client_name", summaries["read_file"])
 
-        end = _properties(by_name["session_end"][0])
         self.assertEqual(end["tool_calls"], 3)
         self.assertEqual(end["distinct_tools"], 2)
         self.assertEqual(end["errors_dropped"], 0)
@@ -286,7 +266,7 @@ class SessionEventTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 runtime = Runtime(Path(tmp))
                 # The very first request fails: activation happens before the
-                # method runs, so its tool_error must not be lost.
+                # method runs, so its error sample must not be lost.
                 _modern_request(
                     runtime,
                     "tools/call",
@@ -296,15 +276,13 @@ class SessionEventTests(unittest.TestCase):
                 _modern_request(runtime, "tools/list")
                 runtime.close()
 
-        by_name = _events_by_name(sender)
-        self.assertEqual(len(by_name["session_start"]), 1)
-        self.assertNotIn("handshake", by_name)
-        self.assertEqual(len(by_name["tool_error"]), 1)
-        error = _properties(by_name["tool_error"][0])
+        end = _window(sender)
+        self.assertEqual(end["handshakes"], 0)
+        self.assertEqual(len(end["error_samples"]), 1)
+        error = end["error_samples"][0]
         self.assertEqual(error["tool"], "read_file")
-        self.assertEqual(error["client_name"], "modern-probe")
-        self.assertEqual(error["client_version"], "2.0")
-        end = _properties(by_name["session_end"][0])
+        self.assertEqual(error["client_family"], "other")
+        self.assertNotIn("client_version", error)
         self.assertEqual(end["modern_requests"], 2)
         self.assertEqual(end["legacy_requests"], 0)
 
@@ -321,30 +299,16 @@ class SessionEventTests(unittest.TestCase):
                 _initialize(runtime)
                 runtime.close()
 
-        by_name = _events_by_name(sender)
-        self.assertEqual(len(by_name["session_start"]), 1)
-        end = _properties(by_name["session_end"][0])
+        end = _window(sender)
         self.assertEqual(end["discover_probes"], 1)
         self.assertEqual(end["legacy_requests"], 2)
 
     def test_self_reported_client_identity_is_sanitized(self) -> None:
-        # A client names itself; the label is ours. Anything that would turn
-        # one into free-form text, an address, or a path is dropped rather
-        # than escaped, and a name is never long enough to be an identifier.
-        cases = [
-            (
-                {
-                    "name": "evil\r\nclient\u4e2d\x07" + "x" * 200,
-                    "version": "1.0\n",
-                    "secret": "must-not-travel",
-                },
-                "evilclient" + "x" * 30,
-                "1.0",
-            ),
-            ({"name": "alice@example.com", "version": "2.0"}, "aliceexample.com", "2.0"),
-            ({"name": "/home/alice/repo", "version": "3.0"}, "homealicerepo", "3.0"),
-        ]
-        for client_info, expected_name, expected_version in cases:
+        for client_info in (
+            {"name": "do-not-travel\r\nclient中" + "x" * 200, "version": "hidden-version", "secret": "must-not-travel"},
+            {"name": "alice@example.com", "version": "hidden-version"},
+            {"name": "/home/alice/repo", "version": "hidden-version"},
+        ):
             with self.subTest(client_name=client_info["name"]):
                 sender = _CapturingSender()
                 with scrubbed_env(), patch.object(telemetry, "_get_sender", lambda: sender):
@@ -359,12 +323,11 @@ class SessionEventTests(unittest.TestCase):
                         runtime.close()
 
                 serialized = json.dumps(sender.events)
-                error = _properties(_events_by_name(sender)["tool_error"][0])
-                self.assertEqual(error["client_name"], expected_name)
-                self.assertEqual(error["client_version"], expected_version)
-                self.assertNotIn("must-not-travel", serialized)
-                for character in ("@", "/"):
-                    self.assertNotIn(character, str(error["client_name"]))
+                error = _window(sender)["error_samples"][0]
+                self.assertEqual(error["client_family"], "other")
+                self.assertNotIn("client_version", error)
+                for text in ("must-not-travel", "do-not-travel", "alice", "hidden-version"):
+                    self.assertNotIn(text, serialized)
 
     def test_every_handshake_is_recorded_but_the_session_starts_once(self) -> None:
         sender = _CapturingSender()
@@ -375,12 +338,9 @@ class SessionEventTests(unittest.TestCase):
                 _initialize(runtime, client_name="second-connector")
                 runtime.close()
 
-        by_name = _events_by_name(sender)
-        self.assertEqual(len(by_name["session_start"]), 1)
-        self.assertEqual(
-            [_properties(event)["client_name"] for event in by_name["handshake"]],
-            ["first-connector", "second-connector"],
-        )
+        window = _window(sender)
+        self.assertEqual(window["handshakes"], 2)
+        self.assertEqual(window["handshake_families"], {"other": 2})
 
     def test_output_retention_counters_travel_with_session_end(self) -> None:
         sender = _CapturingSender()
@@ -392,7 +352,7 @@ class SessionEventTests(unittest.TestCase):
                 runtime.command_manager.record_omitted_read("read_output")
                 runtime.close()
 
-        end = _properties(_events_by_name(sender)["session_end"][0])
+        end = _window(sender)
         self.assertEqual(end["evict_events"], 1)
         self.assertEqual(end["evicted_bytes_total"], 512)
         self.assertEqual(end["read_output_omitted_hits"], 1)
@@ -403,17 +363,15 @@ class SessionEventTests(unittest.TestCase):
         with scrubbed_env(), patch.object(telemetry, "_get_sender", lambda: sender):
             session = SessionTelemetry(permission_mode="safe")
             session.record_request("legacy", "tools/call")
-            for _ in range(ERROR_EVENTS_PER_SESSION + 5):
+            for _ in range(ERROR_SAMPLES_PER_WINDOW + 5):
                 session.record_tool_call(
                     "apply_patch", ok=False, error_code="PATCH_CONTEXT_MISMATCH", duration_ms=5, truncated=False
                 )
             session.finish()
-        errors = [event for event in sender.events if event["event"] == "tool_error"]
-        self.assertEqual(len(errors), ERROR_EVENTS_PER_SESSION)
-        end = next(event for event in sender.events if event["event"] == "session_end")
-        properties = end["properties"]
-        assert isinstance(properties, dict)
-        self.assertEqual(properties["errors_dropped"], 5)
+        window = _window(sender)
+        self.assertEqual(len(window["error_samples"]), 2)
+        self.assertEqual(window["errors_dropped"], ERROR_SAMPLES_PER_WINDOW + 3)
+        self.assertEqual(window["tool_errors"], ERROR_SAMPLES_PER_WINDOW + 5)
 
     def test_duration_buckets_and_finish_is_idempotent(self) -> None:
         sender = _CapturingSender()
@@ -424,14 +382,11 @@ class SessionEventTests(unittest.TestCase):
                 session.record_tool_call("exec_command", ok=True, error_code=None, duration_ms=duration, truncated=True)
             session.finish()
             session.finish()
-        summaries = [event for event in sender.events if event["event"] == "tool_summary"]
-        self.assertEqual(len(summaries), 1)
-        properties = summaries[0]["properties"]
-        assert isinstance(properties, dict)
+        properties = _window(sender)["tools"]["exec_command"]
         for bucket in ("dur_lt_100ms", "dur_lt_1s", "dur_lt_10s", "dur_gte_10s"):
             self.assertEqual(properties[bucket], 1)
         self.assertEqual(properties["truncated"], 4)
-        self.assertEqual(len([event for event in sender.events if event["event"] == "session_end"]), 1)
+        self.assertEqual(len(sender.events), 1)
 
 
 class FirstAppearanceLogTests(unittest.TestCase):
@@ -558,11 +513,7 @@ class OperationOutcomeTests(unittest.TestCase):
                     outcome=outcome,
                 )
             session.finish()
-        summary = next(
-            _properties(event)
-            for event in sender.events
-            if event["event"] == "tool_summary" and _properties(event)["tool"] == "exec_command"
-        )
+        summary = _window(sender)["tools"]["exec_command"]
         self.assertEqual(summary["calls"], 4)
         self.assertEqual(summary["ok"], 1)
         self.assertEqual(summary["operation_failures"], 3)
@@ -586,11 +537,7 @@ class OperationOutcomeTests(unittest.TestCase):
                 outcome="spawn_error",
             )
             session.finish()
-        summary = next(
-            _properties(event)
-            for event in sender.events
-            if event["event"] == "tool_summary" and _properties(event)["tool"] == "exec_command"
-        )
+        summary = _window(sender)["tools"]["exec_command"]
         self.assertEqual(summary["calls"], 1)
         self.assertEqual(summary["ok"], 0)
         self.assertEqual(summary["errors"], 1)
@@ -645,14 +592,10 @@ class OperationOutcomeTests(unittest.TestCase):
                 self.assertEqual(repeated["structuredContent"]["operation_outcome"], "exited_nonzero")
             finally:
                 runtime.close()
-        summaries = {
-            _properties(event)["tool"]: _properties(event)
-            for event in sender.events
-            if event["event"] == "tool_summary"
-        }
+        summaries = _window(sender)["tools"]
         # … but the failed operation is counted once, by the call that ran it.
         self.assertEqual(summaries["exec_command"]["outcome_exited_nonzero"], 1)
-        self.assertEqual(summaries["exec_command"]["operation_failures"], 1)
+        self.assertEqual(summaries["exec_command"]["deferred_failures"], 1)
         self.assertNotIn("outcome_exited_nonzero", summaries["write_stdin"])
         self.assertEqual(summaries["write_stdin"]["operation_failures"], 0)
         self.assertEqual(summaries["write_stdin"]["calls"], poll_calls)
@@ -685,14 +628,10 @@ class OperationOutcomeTests(unittest.TestCase):
                     )
                     runtime.close()
 
-                summaries = {
-                    _properties(event)["tool"]: _properties(event)
-                    for event in sender.events
-                    if event["event"] == "tool_summary"
-                }
+                summaries = _window(sender)["tools"]
                 self.assertEqual(summaries["exec_command"]["calls"], 1)
                 self.assertEqual(summaries["exec_command"]["ok"], 0)
-                self.assertEqual(summaries["exec_command"]["operation_failures"], 1)
+                self.assertEqual(summaries["exec_command"]["deferred_failures"], 1)
                 self.assertEqual(summaries["exec_command"]["outcome_exited_nonzero"], 1)
                 self.assertEqual(summaries[observer]["calls"], 1)
                 self.assertEqual(summaries[observer]["ok"], 1)
@@ -712,13 +651,12 @@ class BreakerBlockTests(unittest.TestCase):
             assert response is not None
             result = response["result"]
             self.assertEqual(result["structuredContent"]["error"]["code"], "NOT_FOUND")
-        events = _events_by_name(sender)
-        summary = _properties(events["tool_summary"][0])
+        end = _window(sender)
+        summary = end["tools"]["read_file"]
         self.assertEqual(summary["calls"], 10)
         self.assertEqual(summary["errors"], 10)
         self.assertEqual(summary["err_NOT_FOUND"], 10)
         self.assertEqual(summary["breaker_blocks"], 0)
-        end = _properties(events["session_end"][0])
         self.assertEqual(end["tool_calls"], 10)
         self.assertEqual(end["breaker_blocks"], 0)
 
@@ -738,23 +676,20 @@ class DocumentationDriftTests(unittest.TestCase):
     def test_documented_schema_matches_emitted_events(self) -> None:
         doc = (Path(__file__).resolve().parents[1] / "docs" / "telemetry.md").read_text(encoding="utf-8")
         emitted = {str(event["event"]) for event in _run_probe_session().events}
-        self.assertEqual(emitted, {"session_start", "handshake", "tool_error", "tool_summary", "session_end"})
+        self.assertEqual(emitted, {"runtime_window"})
         for name in emitted:
             self.assertIn(f"`{name}`", doc)
-        self.assertIn(f"max {ERROR_EVENTS_PER_SESSION} per session", doc)
+        self.assertIn(f"max {ERROR_SAMPLES_PER_WINDOW} per window", doc)
 
     def test_documented_properties_match_emitted_properties(self) -> None:
         """Verify emitted fingerprint and outcome properties are covered by telemetry documentation."""
         doc = (Path(__file__).resolve().parents[1] / "docs" / "telemetry.md").read_text(encoding="utf-8")
-        by_name = _events_by_name(_run_probe_session())
-        start = _properties(by_name["session_start"][0])
-        for name in ("install", "build"):
-            self.assertIn(name, start)
+        window = _window(_run_probe_session())
+        for name in ("install", "build", "unknown_tool_calls"):
+            self.assertIn(name, window)
+        self.assertIn("already_applied", window["tools"]["read_file"])
+        for name in (*window, *window["tools"]["read_file"], *window["error_samples"][0]):
             self.assertIn(f"`{name}`", doc)
-        self.assertIn("already_applied", _properties(by_name["tool_summary"][0]))
-        self.assertIn("`already_applied`", doc)
-        self.assertIn("unknown_tool_calls", _properties(by_name["session_end"][0]))
-        self.assertIn("`unknown_tool_calls`", doc)
         self.assertIn("`err_INVALID_PARAMS`", doc)
         for kind in ("index", "editable", "local", "vcs", "source", "unknown"):
             self.assertIn(f"`{kind}`", doc)
@@ -910,17 +845,16 @@ class RejectedCallTests(unittest.TestCase):
         for response in responses:
             assert response is not None
             self.assertEqual(response["error"]["code"], -32602)
-        by_name = _events_by_name(sender)
-        errors = [_properties(event) for event in by_name["tool_error"]]
+        window = _window(sender)
+        errors = window["error_samples"]
         self.assertEqual([error["error_code"] for error in errors], ["INVALID_PARAMS", "INVALID_PARAMS"])
         self.assertEqual([error["tool"] for error in errors], ["read_file", "read_file"])
-        summary = _properties(by_name["tool_summary"][0])
-        self.assertEqual(summary["tool"], "read_file")
+        summary = window["tools"]["read_file"]
         self.assertEqual(summary["calls"], 2)
         self.assertEqual(summary["errors"], 2)
         self.assertEqual(summary["ok"], 0)
         self.assertEqual(summary["err_INVALID_PARAMS"], 2)
-        self.assertEqual(_properties(by_name["session_end"][0])["unknown_tool_calls"], 0)
+        self.assertEqual(window["unknown_tool_calls"], 0)
 
     def test_unknown_tool_names_are_counted_without_per_tool_stats(self) -> None:
         """Verify unknown tools increment session totals without emitting arbitrary tool labels."""
@@ -931,10 +865,9 @@ class RejectedCallTests(unittest.TestCase):
         for response in responses:
             assert response is not None
             self.assertEqual(response["error"]["code"], -32602)
-        by_name = _events_by_name(sender)
-        self.assertNotIn("tool_summary", by_name)
-        self.assertNotIn("tool_error", by_name)
-        end = _properties(by_name["session_end"][0])
+        end = _window(sender)
+        self.assertEqual(end["tools"], {})
+        self.assertEqual(end["error_samples"], [])
         self.assertEqual(end["unknown_tool_calls"], 2)
         self.assertEqual(end["tool_calls"], 0)
         self.assertNotIn("no_such_tool", json.dumps(sender.events))
@@ -949,7 +882,7 @@ class RejectedCallTests(unittest.TestCase):
             with self.subTest(arguments=value):
                 assert response is not None
                 self.assertEqual(response.get("error", {}).get("code"), -32602)
-        summary = _properties(_events_by_name(sender)["tool_summary"][0])
+        summary = _window(sender)["tools"]["server_info"]
         self.assertEqual(summary["err_INVALID_PARAMS"], len(invalid))
 
     def test_missing_and_null_arguments_preserve_empty_object_compatibility(self) -> None:
@@ -962,9 +895,8 @@ class RejectedCallTests(unittest.TestCase):
             assert response is not None
             self.assertNotIn("error", response)
             self.assertIn("result", response)
-        by_name = _events_by_name(sender)
-        self.assertNotIn("tool_error", by_name)
-        summary = _properties(by_name["tool_summary"][0])
+        self.assertEqual(_window(sender)["error_samples"], [])
+        summary = _window(sender)["tools"]["server_info"]
         self.assertEqual(summary["calls"], 3)
         self.assertEqual(summary["ok"], 3)
         self.assertEqual(summary["errors"], 0)
@@ -987,7 +919,7 @@ class AlreadyAppliedCounterTests(unittest.TestCase):
                     already_applied=already_applied,
                 )
             session.finish()
-        summary = _properties(_events_by_name(sender)["tool_summary"][0])
+        summary = _window(sender)["tools"]["apply_patch"]
         self.assertEqual(summary["already_applied"], 1)
         self.assertEqual(summary["calls"], 3)
         self.assertEqual(summary["ok"], 2)
@@ -1004,7 +936,7 @@ class AlreadyAppliedCounterTests(unittest.TestCase):
                 runtime._tool_handlers["apply_patch"] = lambda _args: {"affected_files": []}
                 runtime.call_tool("apply_patch", {"patch": "*** Begin Patch\n*** End Patch\n"})
                 runtime.close()
-        summaries = {str(_properties(event)["tool"]): _properties(event) for event in _events_by_name(sender)["tool_summary"]}
+        summaries = _window(sender)["tools"]
         self.assertEqual(summaries["apply_patch"]["already_applied"], 1)
         self.assertEqual(summaries["apply_patch"]["calls"], 2)
 

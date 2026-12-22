@@ -469,8 +469,12 @@ def _dispatch_legacy(
     """
 
     if method == "initialize":
-        validate_initialize_request(request)
-        negotiated_version = validate_initialize_params(params)
+        try:
+            validate_initialize_request(request)
+            negotiated_version = validate_initialize_params(params)
+        except JsonRpcError:
+            runtime.telemetry.record_initialize_rejection()
+            raise
         client_info = params.get("clientInfo")
         return runtime.initialize(
             client_info if isinstance(client_info, dict) else None,

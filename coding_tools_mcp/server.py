@@ -242,9 +242,7 @@ WORKSPACE_WRITE_TOOLS = frozenset({"apply_patch", "apply_changes"})
 BREAKER_RESET_COMMAND_TOOLS = frozenset({"exec_command", "kill_command"})
 IDEMPOTENCY_CACHE_ENTRIES = 64
 IDEMPOTENCY_KEY_MAX_LENGTH = 128
-# Command ids remembered only to keep one finished command from being counted
-# as a failed operation once per poll. Comfortably larger than the retained
-# command set, so a command cannot outlive its own ledger entry.
+# Command ids remembered for one-time breaker invalidation only.
 COUNTED_OUTCOME_LEDGER_ENTRIES = 512
 IDEMPOTENCY_KEY_REUSED = "IDEMPOTENCY_KEY_REUSED"
 IDEMPOTENCY_KEY_DESCRIPTION = (
@@ -1756,12 +1754,6 @@ class Runtime:
         # to overflow the LRU; retaining the slot until all registered waiters
         # drain guarantees they replay the result instead of executing twice.
         self._idempotency_pins: dict[tuple[str, str], int] = {}
-        # Command ids whose terminal outcome telemetry has already counted. A
-        # finished command answers every later poll with the same outcome, so
-        # without this one failing build is counted once per poll. The outcome
-        # is always assigned to exec_command, which owns the command.
-        self._counted_command_outcomes: OrderedDict[str, None] = OrderedDict()
-        self._counted_outcomes_lock = threading.Lock()
         # Terminal command results can also invalidate breaker verdicts, but
         # re-reading retained output must not invalidate them again.
         self._breaker_reset_commands: OrderedDict[str, None] = OrderedDict()
@@ -1773,7 +1765,13 @@ class Runtime:
         self.project_context: ProjectContext = (
             project_context if project_context is not None else load_project_context(self.workspace.root)
         )
-        self.telemetry = SessionTelemetry(permission_mode=self.permission_mode, transport=transport)
+        self.telemetry = SessionTelemetry(
+            permission_mode=self.permission_mode,
+            transport=transport,
+            # A supplied manager may serve several runtimes: don't report
+            # the same workspace's evictions once per client.
+            retention_snapshot=self.command_manager.retention_stats_snapshot if self._owns_command_manager else None,
+        )
         self._tool_handlers = {name: getattr(self, name) for name in TOOL_REGISTRY}
         self._event_journal = ToolEventJournal.from_env()
         self._journal_instance_id = secrets.token_hex(16) if self._event_journal else None
@@ -1791,7 +1789,7 @@ class Runtime:
         try:
             if self._owns_command_manager:
                 self.command_manager.close()
-            self.telemetry.finish(output_retention=self.command_manager.retention_stats_snapshot())
+            self.telemetry.finish()
         finally:
             if self._event_journal is not None:
                 self._event_journal.close()
@@ -2328,7 +2326,7 @@ class Runtime:
             if spec.error_status:
                 payload["status"] = spec.error_status
             self._record_breaker_failure(name, fingerprint, payload, breaker_generation)
-            self.emit_tool_trace(name, args, payload, started_at, context=context)
+            self.emit_tool_trace(name, args, payload, started_at, context=context, exception=exc)
             return make_tool_result(name, payload, is_error=True)
         finally:
             self._finish_idempotent_call(idempotency_slot)
@@ -2353,6 +2351,7 @@ class Runtime:
                 name,
                 ok=False,
                 error_code="INVALID_PARAMS",
+                category="validation",
                 duration_ms=max(duration_ms, 0),
                 truncated=False,
                 context=context,
@@ -2577,13 +2576,13 @@ class Runtime:
         started_at: float,
         *,
         context: RequestContext | None = None,
+        exception: Exception | None = None,
     ) -> None:
         """Record call telemetry and optionally emit a trace with redacted arguments."""
         raw_error = payload.get("error")
         error = raw_error if isinstance(raw_error, dict) else {}
         duration_ms = int((time.time() - started_at) * 1000)
         raw_outcome = payload.get("operation_outcome")
-        outcome = self._countable_outcome(name, payload)
         # `context` is passed on as the opaque per-request fact it is: the
         # runtime neither reads the client identity in it nor branches on it.
         self.telemetry.record_tool_call(
@@ -2593,8 +2592,15 @@ class Runtime:
             duration_ms=duration_ms,
             truncated=bool(payload.get("truncated")),
             context=context,
-            outcome=outcome,
-            already_applied=bool(payload.get("ok")) and payload.get("already_applied") is True,
+            outcome=raw_outcome,
+            command_id=payload.get("command_id"),
+            already_applied=payload.get("already_applied") is True,
+            idempotent_replay=payload.get("idempotent_replay") is True,
+            incomplete=payload.get("incomplete") is True,
+            skipped=payload.get("skipped"),
+            category=error.get("category"),
+            engine=payload.get("engine"),
+            exception=exception,
         )
         if os.environ.get(f"{ENV_PREFIX}_TRACE") != "1":
             return
@@ -2664,38 +2670,6 @@ class Runtime:
             while len(self._breaker_reset_commands) > COUNTED_OUTCOME_LEDGER_ENTRIES:
                 self._breaker_reset_commands.popitem(last=False)
             self.breaker.reset()
-
-    def _countable_outcome(self, observer: str, payload: dict[str, Any]) -> str | None:
-        """Return the operation outcome telemetry should count for this call.
-
-        A terminal outcome belongs to the ``exec_command`` call that started
-        the command, not to whichever polling tool first observed it. Every
-        later observer reports that same outcome again, so the command id is
-        claimed once. When a poll wins the claim, its own successful call is
-        recorded without the command outcome and the outcome is attached to
-        the earlier ``exec_command`` summary. ``running`` is not an outcome:
-        it is never counted, so each command contributes exactly one terminal
-        outcome however many calls it took to finish.
-        """
-
-        outcome = payload.get("operation_outcome")
-        if not isinstance(outcome, str):
-            return None
-        if outcome == "running":
-            return None
-        command_id = payload.get("command_id")
-        if not isinstance(command_id, str) or not command_id:
-            return outcome
-        with self._counted_outcomes_lock:
-            if command_id in self._counted_command_outcomes:
-                return None
-            self._counted_command_outcomes[command_id] = None
-            while len(self._counted_command_outcomes) > COUNTED_OUTCOME_LEDGER_ENTRIES:
-                self._counted_command_outcomes.popitem(last=False)
-        if observer != "exec_command":
-            self.telemetry.record_deferred_operation_outcome("exec_command", outcome)
-            return None
-        return outcome
 
     def read_file(self, args: dict[str, Any]) -> dict[str, Any]:
         """Read a bounded UTF-8 line range with its file revision and continuation metadata."""
