@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from coding_tools_mcp.server import CommandRun, Runtime
 
@@ -69,6 +70,53 @@ class OutputAndPatchTests(unittest.TestCase):
         self.command(b"a\xffb")
         page = self.call(output_ref="page")
         self.assertIn("UTF-8", " ".join(page["warnings"]))
+
+    def test_virtual_move_targets_do_not_create_directories_or_conflicts(self):
+        for case, (temporary, final) in enumerate([("note", "note/sub"), ("note/sub", "note"), ("ghost/tmp", "new")]):
+            folder = self.root / str(case)
+            folder.mkdir()
+            (folder / "source").write_text("x\n")
+            request = (
+                f"*** Begin Patch\n*** Update File: {case}/source\n*** Move to: {case}/{temporary}\n@@\n-x\n+y\n"
+                f"*** Update File: {case}/{temporary}\n*** Move to: {case}/{final}\n@@\n-y\n+z\n*** End Patch\n"
+            )
+            for dry in (True, False):
+                with self.subTest(temporary=temporary, final=final, dry=dry):
+                    response = self.runtime.call_tool("apply_patch", {"patch": request, "dry_run": dry})
+                    self.assertFalse(response["isError"], response)
+                    self.assertEqual((folder / "source").exists(), dry)
+                    if not dry:
+                        self.assertEqual((folder / final).read_text(), "z\n")
+                    self.assertFalse((folder / "ghost").exists())
+
+    def test_live_snapshot_does_not_mix_earlier_output_with_a_later_exit(self):
+        with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as process:
+            try:
+                command = CommandRun(command_id="live", process=process)
+                command.append_stdout(b"x\xe4")
+                self.runtime._remember_output_command(command)
+                snapshot = command.retained_stream_segments
+
+                def finish_during_snapshot(stream):
+                    before = snapshot(stream)
+                    command.append_stdout(b"\xb8\xad!")
+                    command.write_input(b"\n")
+                    process.wait(timeout=5)
+                    command.refresh_status()
+                    return before
+
+                first_poll = command.snapshot_since_cursor(256)
+                with patch.object(command, "retained_stream_segments", side_effect=finish_during_snapshot):
+                    first = self.call(output_ref="live")
+                second = self.call(output_ref="live", offset=first["total_stream_bytes"])
+                second_poll = command.snapshot_since_cursor(256)
+                self.assertEqual((first["status"], first["exit_code"], first["operation_outcome"]), ("running", None, "running"))
+                self.assertEqual((second["status"], second["exit_code"], second["operation_outcome"]), ("exited", 0, "exited_0"))
+                self.assertEqual(first["content"] + second["content"], "x中!")
+                self.assertEqual(first_poll["stdout"] + second_poll["stdout"], "x中!")
+            finally:
+                if process.poll() is None:
+                    process.kill()
 
     def test_batch_conflicts_are_rejected_before_writing_in_either_order(self):
         for paths in (["note", "note/sub/part"], ["note/sub/part", "note"]):

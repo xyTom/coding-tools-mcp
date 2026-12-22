@@ -747,6 +747,9 @@ forward to the tail. Offsets remain absolute and stable. UTF-8 characters
 are emitted on the page containing their last byte. With tiny limits the
 text can be empty even when the byte cursor advances; follow `next_action`.
 A gap cannot be reconstructed. Invalid UTF-8 is displayed with a warning.
+At the current end of a running stream, poll again at `total_stream_bytes`.
+The command's regular stdout/stderr polls likewise defer an unfinished UTF-8
+character until its remaining bytes arrive or the stream ends.
 
 `"output_ref"` is a full ref, or a bare command id or `command:<id>` whose
 stream is `"stream"` (default `stdout`); a full ref with a contradicting

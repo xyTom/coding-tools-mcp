@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import ntpath
 import os
 import signal
@@ -10,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any, BinaryIO
 
 from .errors import ToolFailure
-from .textutils import DEFAULT_MAX_LINES, TextTruncation, truncate_text_tail
+from .textutils import DEFAULT_MAX_LINES, truncate_text_tail
 
 
 COMMAND_BUFFER_BYTES = 524_288
@@ -292,27 +293,41 @@ class CommandRun:
             except OSError:
                 pass
 
+    def output_state(self) -> tuple[str, int | None, str | None, str]:
+        """Freeze status before reading bytes; a later exit belongs to the next poll."""
+        self.refresh_status()
+        if not self.closed and not self.timed_out:
+            return "running", None, None, "running"
+        status = self.status()
+        return status, self.exit_code, self.signal_name, self.operation_outcome(status)
+
     def snapshot_since_cursor(self, max_output_bytes: int) -> dict[str, Any]:
         """Advance output cursors and return bounded stream tails with status and loss metadata."""
-        self.refresh_status()
+        status, exit_code, signal_name, outcome = self.output_state()
+        warnings = list(self.warnings)
         with self.lock:
             stdout_omitted = max(0, self.stdout_start_offset - self.stdout_cursor)
             stderr_omitted = max(0, self.stderr_start_offset - self.stderr_cursor)
             stdout_start = max(0, self.stdout_cursor - self.stdout_start_offset)
             stderr_start = max(0, self.stderr_cursor - self.stderr_start_offset)
-            stdout_bytes = bytes(self.stdout[stdout_start:])
-            stderr_bytes = bytes(self.stderr[stderr_start:])
-            self.stdout_cursor = self.stdout_total_bytes
-            self.stderr_cursor = self.stderr_total_bytes
-        stdout_truncation = truncate_output_bytes_tail(stdout_bytes, max_output_bytes)
-        stderr_truncation = truncate_output_bytes_tail(stderr_bytes, max_output_bytes)
-        status = self.status()
+            # Keep the unfinished (at most three-byte) suffix for the next
+            # poll. No decoder state should bridge an eviction gap.
+            stdout, pending_out = decode_output_page(
+                bytes(self.stdout[stdout_start:]), final=status != "running", warnings=warnings
+            )
+            stderr, pending_err = decode_output_page(
+                bytes(self.stderr[stderr_start:]), final=status != "running", warnings=warnings
+            )
+            self.stdout_cursor = self.stdout_total_bytes - pending_out
+            self.stderr_cursor = self.stderr_total_bytes - pending_err
+        stdout_truncation = truncate_text_tail(stdout, max_bytes=max_output_bytes, max_lines=DEFAULT_MAX_LINES)
+        stderr_truncation = truncate_text_tail(stderr, max_bytes=max_output_bytes, max_lines=DEFAULT_MAX_LINES)
         payload: dict[str, Any] = {
             "command_id": self.command_id,
             "status": status,
-            "exit_code": self.exit_code,
-            "signal": self.signal_name,
-            "timed_out": self.timed_out,
+            "exit_code": exit_code,
+            "signal": signal_name,
+            "timed_out": status == "timeout",
             "stdout": stdout_truncation.content,
             "stderr": stderr_truncation.content,
             "stdout_truncated": stdout_truncation.truncated,
@@ -336,9 +351,8 @@ class CommandRun:
             # The tool call itself executed; whether the command succeeded is
             # `operation_outcome`, and only that is what telemetry counts.
             "ok": True,
-            "operation_outcome": self.operation_outcome(status),
+            "operation_outcome": outcome,
         }
-        warnings: list[str] = list(self.warnings)
         if stdout_truncation.truncated:
             warnings.append(f"stdout truncated from tail by {stdout_truncation.truncated_by}")
         if stderr_truncation.truncated:
@@ -555,9 +569,21 @@ def _trim_buffer(
     return overflow
 
 
-def truncate_output_bytes_tail(data: bytes, max_bytes: int, max_lines: int = DEFAULT_MAX_LINES) -> TextTruncation:
-    return truncate_text_tail(
-        data.decode("utf-8", errors="replace"),
-        max_lines=max_lines,
-        max_bytes=max_bytes,
-    )
+def decode_output_page(
+    data: bytes, *, final: bool, warnings: list[str], previous: bytes = b""
+) -> tuple[str, int]:
+    """Emit each UTF-8 character with its last byte, and count pending bytes.
+
+    Absolute-offset reads seed from at most three contiguous retained bytes.
+    Cursor-based reads keep any unfinished bytes for their next poll instead.
+    """
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    decoder.decode(previous)
+    decoder.errors = "strict"
+    try:
+        text = decoder.decode(data, final=final)
+    except UnicodeDecodeError:
+        warnings.append("Output contains invalid or evicted UTF-8 bytes; undecodable text was replaced.")
+        decoder.errors = "replace"
+        text = decoder.decode(data, final=final)
+    return text, len(decoder.getstate()[0])

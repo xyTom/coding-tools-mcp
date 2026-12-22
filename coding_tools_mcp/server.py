@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import codecs
 import ctypes
 import errno
 import hashlib
@@ -83,6 +82,7 @@ from .processes import (
     COMMAND_HEAD_BUFFER_DIVISOR,
     COMMAND_OUTCOMES,
     CommandRun,
+    decode_output_page,
     spawn_process,
     start_reader_threads,
     start_command_watchdog,
@@ -1224,25 +1224,6 @@ def truncation_fields(truncation: TextTruncation) -> dict[str, Any]:
 def command_output_refs(command_id: str) -> dict[str, str]:
     """Return stable stdout and stderr paging references for a command."""
     return {stream: f"command:{command_id}:{stream}" for stream in ("stdout", "stderr")}
-
-
-def _decode_output_page(data: bytes, start: int, end: int, *, final: bool, warnings: list[str]) -> str:
-    """Emit each UTF-8 character on the page containing its final byte.
-
-    Seed from at most three contiguous bytes of lookbehind. A page as small
-    as one byte still advances, and repeating any request is stateless.
-    """
-    if start >= len(data):
-        return ""
-    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    decoder.decode(data[max(0, start - 3) : start])
-    decoder.errors = "strict"
-    try:
-        return decoder.decode(data[start:end], final=final)
-    except UnicodeDecodeError:
-        warnings.append("Output contains invalid or evicted UTF-8 bytes; undecodable text was replaced.")
-        decoder.errors = "replace"
-        return decoder.decode(data[start:end], final=final)
 
 
 def read_output_action(output_ref: str, *, offset: int = 0, limit: int | None = None) -> dict[str, Any]:
@@ -4446,7 +4427,7 @@ class Runtime:
             command_id, stream = bare.group(1), requested_stream or "stdout"
             output_ref = f"command:{command_id}:{stream}"
         command = self._get_output_command(command_id)
-        command.refresh_status()
+        status, exit_code, _, outcome = command.output_state()
         head, tail, tail_start_offset, total_stream_bytes, dropped_bytes = command.retained_stream_segments(stream)
         requested_offset = max(0, int(args.get("offset", 0)))
         limit = max(1, min(int(args.get("limit", EXEC_PREVIEW_BYTES)), COMMAND_BUFFER_BYTES))
@@ -4456,7 +4437,6 @@ class Runtime:
         # tail [tail_start_offset, total). Serve from whichever segment holds
         # the requested offset; offsets inside the evicted gap clamp forward
         # to the tail. Chunks never span the gap so offsets stay stable.
-        status = command.status()
         if not evicted_gap_bytes:
             base, segment = 0, head[:tail_start_offset] + tail
         elif requested_offset < head_len:
@@ -4470,7 +4450,12 @@ class Runtime:
         omitted_bytes = offset - requested_offset
         warnings: list[str] = []
         final = end == len(segment) and (base + end < total_stream_bytes or status != "running")
-        content = _decode_output_page(segment, start, end, final=final, warnings=warnings)
+        content, _ = decode_output_page(
+            segment[start:end],
+            previous=segment[max(0, start - 3) : start] if start < end else b"",
+            final=final,
+            warnings=warnings,
+        )
         if omitted_bytes:
             warnings.append(f"{stream} offset skipped dropped bytes")
         if evicted_gap_bytes:
@@ -4484,8 +4469,8 @@ class Runtime:
         result = {
             "command_id": command.command_id,
             "status": status,
-            "exit_code": command.exit_code if status != "running" else None,
-            "operation_outcome": command.operation_outcome(status),
+            "exit_code": exit_code,
+            "operation_outcome": outcome,
             "output_ref": output_ref,
             "stream_output_ref": f"command:{command.command_id}:{stream}",
             "stream": stream,

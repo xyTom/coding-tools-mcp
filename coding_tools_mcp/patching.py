@@ -199,7 +199,17 @@ class AtomicPatchCommitter:
         if not changes:
             return
         self.validate_targets(changes)
-        mutations = [change for change in changes if change.action != "verify"]
+        # A path staged and then moved/deleted before commit never existed
+        # on disk. Check that it is still absent, but do not create its
+        # parents or require it to remain absent if a final write needs it
+        # as a directory.
+        concrete = []
+        for change in changes:
+            if change.action == "delete" and change.baseline.data is None:
+                self._assert_baseline(change)
+            else:
+                concrete.append(change)
+        mutations = [change for change in concrete if change.action != "verify"]
         created_dirs: list[Path] = []
         prepared: dict[Path, Path] = {}
         backups: dict[Path, Path] = {}
@@ -211,7 +221,7 @@ class AtomicPatchCommitter:
                 if change.action == "write":
                     prepared[change.path] = _prepare_file(change)
 
-            for change in changes:
+            for change in concrete:
                 self._assert_baseline(change)
 
             for change in mutations:
