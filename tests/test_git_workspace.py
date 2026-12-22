@@ -239,6 +239,12 @@ class GitWorkspaceTests(unittest.TestCase):
         link.symlink_to("b")
         self.assertEqual(self.call("git_status", path="link")["entries"][0]["path"], "link")
         self.assertEqual(self.call("git_diff", path="link")["files"][0]["path"], "link")
+        (self.root / "b").unlink()
+        for name in ("git_status", "git_log", "git_diff"):
+            with self.subTest(tool=name):
+                result = self.runtime.call_tool(name, {"path": "link"})
+                self.assertEqual(result["structuredContent"]["error"]["code"], "NOT_FOUND")
+                self.assertNotIn(str(self.root), result["content"][0]["text"])
 
     def test_untracked_file_disappears_between_listing_and_diff(self):
         temporary = self.root / "vanishing"

@@ -2102,7 +2102,10 @@ class Runtime:
             return "."
         # Validate the target as usual, but a tracked link is itself an
         # entry in Git. Don't accidentally filter on its destination.
-        resolved = self.resolve_for_write(raw_path)
+        try:
+            resolved = self.resolve_for_write(raw_path)
+        except FileNotFoundError as exc:
+            raise ToolFailure("NOT_FOUND", f"Unresolved Git path: {raw_path}", category="not_found") from exc
         leaf = self.workspace.root / raw_path
         if leaf.is_symlink():
             return leaf.relative_to(self.workspace.root).as_posix()
