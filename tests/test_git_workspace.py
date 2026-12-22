@@ -160,6 +160,101 @@ class GitWorkspaceTests(unittest.TestCase):
             self.assertTrue(files["binary"]["binary"])
             self.assertEqual(files["delete"]["status"], "deleted")
 
+    def test_filtered_status_and_deleted_file_history(self):
+        (self.root / "clean").write_bytes(b"clean\n")
+        gone = self.root / "gone"
+        gone.write_bytes(b"source\n")
+        self.commit()
+        gone.unlink()
+        self.assertTrue(self.call("git_status", path="clean")["clean"])
+        self.assertNotIn("Working tree clean.", self.text)
+        self.assertIn("clean", self.text)
+        self.assertFalse(self.call("git_status", path="gone")["clean"])
+        self.assertEqual(self.call("git_log", path="gone")["commits"][0]["subject"], "fixture")
+        self.commit()
+        self.assertEqual(self.call("git_blame", rev="HEAD~", path="gone")["lines"][0]["content"], "source")
+
+    def test_show_preserves_tags_blobs_and_trees(self):
+        (self.root / "one.md").write_bytes(b"content\n")
+        self.commit()
+        self.git("tag", "-a", "-m", "Build notes 0.1", "release")
+        self.git("config", "i18n.logOutputEncoding", "ISO-8859-1")
+        self.git("commit", "--allow-empty", "-qm", "café")
+        self.assertIn("café", self.call("git_show")["content"])
+        self.assertEqual(self.call("git_show", rev="HEAD:one.md")["content"], "content\n")
+        tree = self.call("git_show", rev="HEAD^{tree}")
+        self.assertIn("one.md", tree["content"])
+        self.assertEqual(tree["files"], [])
+        tag = self.call("git_show", rev="release")
+        self.assertIn("Build notes 0.1", tag["content"])
+        self.assertEqual(tag["files"][0]["path"], "one.md")
+
+    def test_unmerged_files_keep_their_patch_and_workspace_paths(self):
+        sub = self.root / "nest"
+        sub.mkdir()
+        target = sub / "file.txt"
+        target.write_bytes(b"base\n")
+        self.commit()
+        self.git("checkout", "-qb", "topic")
+        target.write_bytes(b"topic\n")
+        self.commit()
+        self.git("checkout", "-q", "-")
+        target.write_bytes(b"primary\n")
+        self.commit()
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git("merge", "topic")
+        self.set_workspace(sub)
+        data = self.call("git_diff")
+        self.assertEqual([row["path"] for row in data["files"]], ["file.txt"])
+        self.assertIn("<<<<<<<", data["diff"])
+        (sub / "ordinary").write_bytes(b"unchanged\n")
+        self.git("add", "nest/ordinary")
+        (sub / "ordinary").write_bytes(b"changed\n")
+        data = self.call("git_diff")
+        self.assertCountEqual([row["path"] for row in data["files"]], ["file.txt", "ordinary"])
+        self.assertIn("<<<<<<<", data["diff"])
+        self.assertIn("+changed", data["diff"])
+        self.assertIn("file.txt", [row["path"] for row in self.call("git_diff", staged=True, unstaged=False)["files"]])
+        target.write_bytes(b"resolved\n")
+        self.commit()
+        self.assertEqual(self.call("git_show")["files"][0]["path"], "file.txt")
+
+    def test_blame_source_lines_are_not_porcelain_headers(self):
+        content = "a" * 40 + " 32 99 test\rnumber"
+        (self.root / "notes").write_bytes((content + "\nsecond\n").encode())
+        self.commit()
+        row = self.call("git_blame", path="notes", max_lines=1)
+        self.assertEqual(row["lines"][0]["content"], content)
+        self.assertEqual(row["lines"][0]["line"], 1)
+        self.assertTrue(row["truncated"])
+
+    @unittest.skipIf(os.name == "nt", "creating file symlinks may require privileges")
+    def test_git_path_filters_keep_a_tracked_link_name(self):
+        for name in ("a", "b"):
+            (self.root / name).write_bytes(name.encode())
+        link = self.root / "link"
+        link.symlink_to("a")
+        self.commit()
+        link.unlink()
+        link.symlink_to("b")
+        self.assertEqual(self.call("git_status", path="link")["entries"][0]["path"], "link")
+        self.assertEqual(self.call("git_diff", path="link")["files"][0]["path"], "link")
+
+    def test_untracked_file_disappears_between_listing_and_diff(self):
+        temporary = self.root / "vanishing"
+        temporary.write_bytes(b"temporary\n")
+        invoke = self.runtime._run_git_bytes
+
+        def after_listing(cmd, **kwargs):
+            if "--no-index" in cmd:
+                temporary.unlink()
+            return invoke(cmd, **kwargs)
+
+        self.runtime._run_git_bytes = after_listing
+        diff = self.call("git_diff")
+        self.assertTrue(diff["warnings"])
+        self.assertIn("could not be diffed", self.text)
+
     def test_blame_reports_only_real_lines_and_pages(self):
         (self.root / "many").write_bytes(b"x\n" * 205)
         (self.root / "one").write_bytes(b"x\n")

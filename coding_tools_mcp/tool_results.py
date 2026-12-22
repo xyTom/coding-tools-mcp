@@ -354,7 +354,10 @@ def _render_git_status(payload: dict[str, Any]) -> str:
             f"{entry.get('index_status', ' ')}{entry.get('worktree_status', ' ')} {source}{_git_display_path(entry.get('path', ''))}"
         )
     if not entries:
-        lines.append("Working tree clean.")
+        if payload.get("filtered"):
+            lines.append(f"No changes matching the filter at {_git_display_path(payload['path'])}.")
+        else:
+            lines.append("Working tree clean.")
     if payload.get("truncated"):
         lines.append("… status entries truncated; narrow path or raise max_entries.")
     return "\n".join(lines)
@@ -372,8 +375,13 @@ def _git_display_path(path: str) -> str:
 
 
 def _render_git_patch(payload: dict[str, Any], key: str, empty: str) -> str:
-    paths = [_git_display_path(row["path"]) for row in payload.get("files", []) if isinstance(row.get("path"), str)]
+    if not payload.get("is_repo", True):
+        return "\n".join(["Not a Git repository.", *_render_warnings(payload)])
     lines = _render_warnings(payload)
+    paths = []
+    for row in payload.get("files", []):
+        source = json.dumps(row["original_path"], ensure_ascii=False) + " -> " if row.get("original_path") else ""
+        paths.append(source + json.dumps(row["path"], ensure_ascii=False))
     if paths:
         lines.append("Workspace paths: " + ", ".join(paths))
     lines.append(_render_key(payload, key, empty))
@@ -410,6 +418,8 @@ def _render_git_log(payload: dict[str, Any]) -> str:
 
 
 def _render_git_blame(payload: dict[str, Any]) -> str:
+    if not payload.get("is_repo", True):
+        return "\n".join(["Not a Git repository.", *_render_warnings(payload)])
     lines = payload.get("lines")
     if not isinstance(lines, list) or not lines:
         return "No blame lines found."

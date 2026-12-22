@@ -78,14 +78,18 @@ def diff_files(data: bytes, scope: GitScope, *, from_repository: bool = False) -
         if not record:
             continue
         if record.startswith(":"):
+            # A combined record has one status per parent but only one path.
+            # Git ignores --relative on these records (including conflicts).
+            combined = record.startswith("::")
             code = record.rsplit(" ", 1)[-1][0]
             name = _field(records)
             original = None
-            if code in ("R", "C"):
+            if not combined and code in ("R", "C"):
                 original, name = name, _field(records)
+            status = {"A": "added", "D": "deleted", "R": "renamed", "C": "copied", "U": "unmerged"}.get(code, "modified")
             item = {
-                "path": scope.display(name, from_repository=from_repository),
-                "status": {"A": "added", "D": "deleted", "R": "renamed", "C": "copied"}.get(code, "modified"),
+                "path": scope.display(name, from_repository=from_repository or combined),
+                "status": "unmerged" if combined and not from_repository else status,
             }
             if original is not None:
                 item["original_path"] = scope.display(original, from_repository=from_repository)

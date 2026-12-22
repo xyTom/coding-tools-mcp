@@ -2078,9 +2078,15 @@ class Runtime:
         return self.workspace.resolve_for_write(raw_path)
 
     def git_path_filter(self, raw_path: str) -> str:
-        if raw_path == ".":
+        if raw_path and PurePosixPath(raw_path) == PurePosixPath("."):
             return "."
-        return self.resolve_for_write(raw_path).display
+        # Validate the target as usual, but a tracked link is itself an
+        # entry in Git. Don't accidentally filter on its destination.
+        resolved = self.resolve_for_write(raw_path)
+        leaf = self.workspace.root / raw_path
+        if leaf.is_symlink():
+            return leaf.relative_to(self.workspace.root).as_posix()
+        return resolved.display
 
     def _exec_environment_summary(self) -> dict[str, Any]:
         return {
@@ -4056,14 +4062,19 @@ class Runtime:
     def _run_git_bytes(
         self, cmd: list[str], *, timeout: int | None = None, env: dict[str, str] | None = None
     ) -> subprocess.CompletedProcess[bytes]:
-        return subprocess.run(
-            cmd,
-            text=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=timeout,
-            env=self._git_env() if env is None else env,
-        )
+        try:
+            return subprocess.run(
+                cmd,
+                text=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=timeout,
+                env=self._git_env() if env is None else env,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ToolFailure("GIT_ERROR", "Git command timed out.", retryable=True) from exc
+        except OSError as exc:
+            raise ToolFailure("GIT_ERROR", "Git command could not start.") from exc
 
     def _git_scope(
         self, filters: list[str], *, env: dict[str, str]
@@ -4073,7 +4084,7 @@ class Runtime:
         root = self.workspace.root
         targets = [root / name for name in filters] or [root]
         def containing_directory(path: Path) -> Path:
-            while path != root and not path.is_dir():
+            while path != root and (path.is_symlink() or not path.is_dir()):
                 path = path.parent
             return path
 
@@ -4585,12 +4596,12 @@ class Runtime:
         return command
 
     def git_status(self, args: dict[str, Any]) -> dict[str, Any]:
-        resolved = self.resolve_existing(str(args.get("path", ".")))
+        path = self.git_path_filter(str(args.get("path", ".")))
         max_entries = int(args.get("max_entries", 1000))
         include_untracked = bool(args.get("include_untracked", True))
         git = require_git()
         git_env = self._git_env()
-        scope, warnings = self._git_scope([resolved.display], env=git_env)
+        scope, warnings = self._git_scope([path], env=git_env)
         if scope is None:
             return {"is_repo": False, "clean": False, "entries": [], "truncated": False, "warnings": warnings}
         cmd = scope.command(git, "status", "--porcelain=v1", "-b", "-z",
@@ -4607,6 +4618,8 @@ class Runtime:
             "upstream": upstream,
             "ahead": ahead,
             "behind": behind,
+            "path": path,
+            "filtered": bool(scope.paths) or not include_untracked,
             "clean": not entries,
             "entries": entries,
             "truncated": truncated,
@@ -4636,6 +4649,14 @@ class Runtime:
             if completed.returncode not in {0, 1}:
                 raise ToolFailure("GIT_ERROR", completed.stderr.decode("utf-8", errors="replace"))
             chunk, changes = split_diff(completed.stdout, scope)
+            if any(item["status"] == "unmerged" for item in changes):
+                # Git drops combined patch text when --raw is also present,
+                # even when the same result still has other ordinary hunks.
+                cmd = scope.command(git, "diff", "--relative", "--no-ext-diff", "--no-color", f"--unified={context}", *flags)
+                completed = self._run_git_bytes(cmd, timeout=10, env=git_env)
+                if completed.returncode or not completed.stdout:
+                    raise ToolFailure("GIT_ERROR", "Git could not display the unresolved changes.")
+                chunk = completed.stdout
             chunks.append(chunk)
             files.extend(changes)
         if include_untracked:
@@ -4658,7 +4679,7 @@ class Runtime:
                         continue
                     cmd = [git, "-C", str(scope.cwd), "diff", "--no-index", *options, "--", os.devnull, path]
                     completed = self._run_git_bytes(cmd, timeout=10, env=git_env)
-                    if completed.returncode not in {0, 1}:
+                    if completed.returncode not in {0, 1} or (not completed.stdout and completed.stderr):
                         warnings.append(f"untracked file could not be diffed: {display}")
                         continue
                     chunk, changes = split_diff(completed.stdout, scope)
@@ -4709,19 +4730,20 @@ class Runtime:
         diff_truncation = truncate_text_head(diff, max_lines=DEFAULT_MAX_LINES, max_bytes=max_bytes)
         diff_text = diff_truncation.content
         truncated = diff_truncation.truncated
+        warnings = ["non-git diff fallback"] + (["diff truncated"] if truncated else [])
         return {
             "diff": diff_text,
-            "files": files,
+            "files": bounded_git_files(files, warnings),
             **truncation_fields(diff_truncation),
-            "warnings": ["non-git diff fallback"] + (["diff truncated"] if truncated else []),
+            "warnings": warnings,
         }
 
     def git_log(self, args: dict[str, Any]) -> dict[str, Any]:
         git = require_git()
         git_env = self._git_env()
         requested_path = str(args.get("path", "."))
-        resolved = self.resolve_existing(requested_path)
-        scope, warnings = self._git_scope([resolved.display], env=git_env)
+        path = self.git_path_filter(requested_path)
+        scope, warnings = self._git_scope([path], env=git_env)
         if scope is None:
             return {"is_repo": False, "commits": [], "truncated": False, "warnings": warnings}
         ref = validate_git_ref(str(args.get("ref", "HEAD")))
@@ -4753,7 +4775,7 @@ class Runtime:
         result = {
             "is_repo": True,
             "ref": ref,
-            "path": resolved.display,
+            "path": path,
             "max_count": max_count,
             "skip": skip,
             "commits": commits[:max_count],
@@ -4782,19 +4804,22 @@ class Runtime:
         context = int(args.get("context_lines", 3))
         max_bytes = int(args.get("max_bytes", 262144))
         include_diff = bool(args.get("include_diff", True))
-        # Pin the revision so the display and the path records describe the
-        # same commit even if another process moves HEAD between commands.
-        commit = self._git_rev_parse(scope.cwd, f"{rev}^{{commit}}", env=git_env)
-        if not commit:
-            raise ToolFailure("GIT_ERROR", "Cannot resolve Git commit.")
-        options = ["show", "--no-ext-diff", "--no-color"]
-        cmd = scope.command(git, *options, "--relative", "--format=fuller", f"--unified={context}" if include_diff else "--no-patch", commit)
+        # Pin the object itself for display (including annotated tags,
+        # blobs and trees); only peel to a commit for path records.
+        oid = self._git_rev_parse(scope.cwd, rev, env=git_env)
+        if not oid:
+            raise ToolFailure("GIT_ERROR", "Cannot resolve Git revision.")
+        commit = self._git_rev_parse(scope.cwd, f"{oid}^{{commit}}", env=git_env)
+        if not commit and scope.cwd != scope.repository:
+            raise ToolFailure("GIT_ERROR", "Object display requires a workspace covering the repository.")
+        options = ["-c", "i18n.logOutputEncoding=UTF-8", "show", "--no-ext-diff", "--no-color"]
+        cmd = scope.command(git, *options, "--relative", "--format=fuller", f"--unified={context}" if include_diff else "--no-patch", oid)
         completed = self._run_git_bytes(cmd, timeout=10, env=git_env)
         if completed.returncode:
             raise ToolFailure("GIT_ERROR", completed.stderr.decode("utf-8", errors="replace").strip() or "git show failed")
         truncation = truncate_text_head(completed.stdout.decode("utf-8", errors="replace"), max_lines=DEFAULT_MAX_LINES, max_bytes=max_bytes)
         files = []
-        if include_diff:
+        if include_diff and commit:
             # A combined merge diff ignores --relative for its raw records.
             # Request repository coordinates explicitly for *all* show records.
             cmd = scope.command(git, *options, "--no-relative", "--format=", "--raw", "--numstat", "-z", commit)
@@ -4817,12 +4842,12 @@ class Runtime:
         git = require_git()
         git_env = self._git_env()
         requested_path = str(args.get("path", ""))
-        resolved = self.resolve_existing(requested_path)
-        if resolved.path.is_dir():
+        path = self.git_path_filter(requested_path)
+        if not args.get("rev") and self.resolve_existing(requested_path).path.is_dir():
             raise ToolFailure("IS_DIRECTORY", "Path is a directory.", category="validation")
-        scope, warnings = self._git_scope([resolved.display], env=git_env)
+        scope, warnings = self._git_scope([path], env=git_env)
         if scope is None:
-            return {"is_repo": False, "path": resolved.display, "lines": [], "truncated": False, "warnings": warnings}
+            return {"is_repo": False, "path": path, "lines": [], "truncated": False, "warnings": warnings}
         ref_arg = args.get("rev")
         ref = validate_git_ref(str(ref_arg)) if isinstance(ref_arg, str) and ref_arg else None
         start_line = int(args.get("start_line", 1))
@@ -4834,17 +4859,21 @@ class Runtime:
             if int(end_line) < start_line:
                 raise ToolFailure("INVALID_ARGUMENT", "end_line must be >= start_line.", category="validation")
             probe_end = min(int(end_line), probe_end)
-        cmd = scope.command(git, "blame", "--line-porcelain", "-L", f"{start_line},{probe_end}", *([ref] if ref else []))
-        completed = self._run_git_text(cmd, timeout=10, env=git_env)
+        cmd = scope.command(
+            git, "-c", "i18n.logOutputEncoding=UTF-8", "blame",
+            "--line-porcelain", "-L", f"{start_line},{probe_end}", *([ref] if ref else []),
+        )
+        completed = self._run_git_bytes(cmd, timeout=10, env=git_env)
         if completed.returncode != 0:
-            raise ToolFailure("GIT_ERROR", completed.stderr.strip() or "git blame failed", category="runtime")
-        lines = parse_git_blame_porcelain(completed.stdout)
+            raise ToolFailure("GIT_ERROR", decode_git(completed.stderr).strip() or "git blame failed", category="runtime")
+        # Git numbers source lines at LF. A bare CR is still source text.
+        lines = parse_git_blame_porcelain(decode_git(completed.stdout).replace("\r\n", "\n"))
         truncated = len(lines) > max_lines
         lines = lines[:max_lines]
         final_line = start_line + len(lines) - 1
         result = {
             "is_repo": True,
-            "path": resolved.display,
+            "path": path,
             "rev": ref,
             "start_line": start_line,
             "end_line": final_line,
@@ -5531,8 +5560,11 @@ def parse_git_blame_porcelain(output: str) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     current: dict[str, Any] = {}
     for raw in output.split("\n"):
+        if raw.startswith("\t"):
+            rows.append({**current, "content": raw[1:]})
+            continue
         parts = raw.split()
-        if len(parts) >= 3 and re.fullmatch(r"[0-9a-fA-F^]{40}", parts[0]):
+        if len(parts) >= 3 and re.fullmatch(r"(?:[0-9a-fA-F^]{40}|[0-9a-fA-F]{64})", parts[0]):
             current = {
                 "commit": parts[0].lstrip("^"),
                 "original_line": int(parts[1]) if parts[1].isdigit() else None,
@@ -5552,10 +5584,6 @@ def parse_git_blame_porcelain(output: str) -> list[dict[str, Any]]:
         if raw.startswith("summary "):
             current["summary"] = raw.removeprefix("summary ")
             continue
-        if raw.startswith("\t"):
-            row = dict(current)
-            row["content"] = raw[1:]
-            rows.append(row)
     return rows
 
 
@@ -6161,7 +6189,10 @@ def output_schemas() -> dict[str, dict[str, Any]]:
             "next_action": {"type": ["object", "null"], "additionalProperties": True},
             "warnings": string_array,
         },
-        "git_status": {"is_repo": boolean, "branch": nullable_string, "entries": object_array, **git_text},
+        "git_status": {
+            "is_repo": boolean, "branch": nullable_string, "path": string,
+            "filtered": boolean, "clean": boolean, "entries": object_array, **git_text,
+        },
         "git_diff": {"diff": string, "files": object_array, "include_untracked": boolean, **git_text},
         "git_log": {"is_repo": boolean, "commits": object_array, **git_text},
         "git_show": {"content": string, "files": object_array, **git_text},

@@ -750,7 +750,9 @@ entries and the `files` arrays in `git_diff` and `git_show` use workspace
 coordinates, including `original_path` on renames. Use these fields rather
 than parsing patch headers, which are Git display text. The two patch tools
 report at most 1,000 file records, with a warning on overflow, independently
-of the patch text budget.
+of the patch text budget. The `clean` flag describes the requested status
+scope only (`path`, `filtered`), including when untracked files were excluded.
+A path may refer to a deleted file in status, log, and blame with a revision.
 
 Inputs: `"path"`, `"include_untracked"`, `"max_entries"`.
 
@@ -779,6 +781,10 @@ Annotations: `{"title":"Git log","readOnlyHint":true,"destructiveHint":false,"id
 ### git_show
 
 Inputs: `"rev"`, `"path"`, `"paths"`, `"include_diff"`, `"context_lines"`, `"max_bytes"`.
+
+Commit and tag display retains the requested object metadata. Direct blob or
+tree display requires the repository to be within the workspace, because a
+Git path filter cannot scope arbitrary object contents.
 
 Annotations: `{"title":"Git show","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}`.
 
