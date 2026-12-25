@@ -659,6 +659,52 @@ class RuntimeHelperTests(unittest.TestCase):
             self.assertFalse(dangerous.landlock_enabled())
             self.assertEqual(dangerous.global_tmp_write_policy(), "allowed")
 
+    def test_safe_mode_blocks_bare_variable_in_command_position(self) -> None:
+        with TemporaryDirectory() as tmp:
+            safe = Runtime(Path(tmp))
+            blocked = [
+                "c=cu'rl'; $c example.com",
+                "$c example.com",
+                "FOO=bar $c example.com",
+                "echo hi | $c example.com",
+                "echo hi\n$c example.com",
+                "if true; then $c example.com; fi",
+                "while $c example.com; do echo hi; done",
+                "! $c example.com",
+                "env FOO=bar $c example.com",
+                "exec $c example.com",
+                "command $c example.com",
+                "$HOME/bin/tool --version",
+                "cu$Xrl example.com",
+                "timeout 5 $c example.com",
+                "env nohup $c example.com",
+                "case $x in a) $c example.com;; esac",
+                "f() { $c example.com; }; f",
+                "diff <($c example.com) file.txt",
+            ]
+            for command in blocked:
+                with self.subTest(command=command):
+                    with self.assertRaises(ToolFailure) as caught:
+                        safe._check_command_policy(command, {})
+                    self.assertEqual(
+                        caught.exception.details.get("permission"), "shell_expansion"
+                    )
+            # Bare expansion outside command position stays allowed in safe
+            # mode: the executable is still statically known.
+            for command in [
+                "echo $HOME",
+                'echo "$HOME"',
+                "c=$HOME; echo $c",
+                "echo hi > $OUT_FILE",
+                "grep $PATTERN file.txt",
+                "for ((i=0;i<$n;i++)); do echo $i; done",
+                "cat <<EOF\n$c\nEOF",
+            ]:
+                with self.subTest(command=command):
+                    safe._check_command_policy(command, {})
+            trusted = Runtime(Path(tmp), permission_mode="trusted")
+            trusted._check_command_policy("c=cu'rl'; $c example.com", {})
+
     def test_command_env_all_preserves_toolchain_environment_but_filters_sensitive_values(self) -> None:
         with TemporaryDirectory() as tmp:
             workspace = Path(tmp)
