@@ -3861,7 +3861,9 @@ class Runtime:
                     details={"permission": INLINE_SCRIPT_PERMISSION, **inline_script},
                 )
         compact = " ".join(cmd.split()).lower()
-        if not self.capabilities.shell_expansion and SHELL_EXPANSION_RE.search(cmd):
+        if not self.capabilities.shell_expansion and (
+            SHELL_EXPANSION_RE.search(cmd) or command_position_variable_expansion(cmd)
+        ):
             raise ToolFailure(
                 "PERMISSION_REQUIRED",
                 "Shell command substitution and parameter expansion require explicit permission.",
@@ -3963,9 +3965,13 @@ class Runtime:
     def _reject_setuid_executable(self, executable: str) -> None:
         if not executable:
             return
-        executable_path = Path(executable) if "/" in executable else Path(shutil.which(executable) or "")
-        if not str(executable_path):
+        resolved = executable if "/" in executable else shutil.which(executable)
+        if not resolved:
+            # Path("") is Path("."), whose mode says nothing about the
+            # executable and would misreport unknown names as privileged
+            # whenever the server cwd is setgid.
             return
+        executable_path = Path(resolved)
         try:
             stat = executable_path.stat()
         except OSError:
@@ -5165,6 +5171,150 @@ def strip_heredoc_payloads(command: str) -> str:
         live.append(char)
         index += 1
     return "".join(live)
+
+
+BARE_VARIABLE_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|[@*#?$!0-9-])")
+# Keywords after which the next word is again in command position.
+COMMAND_POSITION_KEYWORDS = {"if", "then", "elif", "else", "while", "until", "do", "!", "{", "coproc"}
+# Wrappers whose first non-option argument is the real command, so a bare
+# variable there is still in command position (`env $c`, `timeout 5 $c`).
+COMMAND_WRAPPER_OPTIONS_WITH_ARGUMENT = {
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
+    "exec": {"-a"},
+    "command": set(),
+    "builtin": set(),
+    "nohup": set(),
+    "setsid": set(),
+    "nice": {"-n", "--adjustment"},
+    "timeout": {"-k", "--kill-after", "-s", "--signal"},
+    "stdbuf": {"-i", "--input", "-o", "--output", "-e", "--error"},
+    "xargs": {"-I", "-n", "-P", "-L", "-d", "-a", "-E", "-s"},
+}
+
+
+def command_position_variable_expansion(command: str) -> bool:
+    """Whether a bare ``$var`` decides which executable runs.
+
+    Safe mode already blocks command substitution and ``${...}`` anywhere,
+    but a bare variable was only scanned literally: ``c=cu'rl'; $c host``
+    hid the executable name from the network/destructive checks. Only
+    command position is blocked; ``echo $HOME`` keeps working because the
+    executable there is still statically known. Like the existing
+    ``${...}`` scan this is quote-blind, so a quoted ``'$c'`` in command
+    position is refused too.
+    """
+
+    # Heredoc bodies are data, and an unquoted newline ends a command just
+    # like ';' — shlex would otherwise merge the next line into the
+    # previous command's arguments and hide its executable.
+    scannable = strip_heredoc_payloads(command)
+    live: list[str] = []
+    in_single = in_double = False
+    index = 0
+    while index < len(scannable):
+        char = scannable[index]
+        if char == "\\" and not in_single and index + 1 < len(scannable):
+            live.append(scannable[index : index + 2])
+            index += 2
+            continue
+        if char == "'" and not in_double:
+            in_single = not in_single
+        elif char == '"' and not in_single:
+            in_double = not in_double
+        elif char == "\n" and not in_single and not in_double:
+            live.append(" ; ")
+            index += 1
+            continue
+        live.append(char)
+        index += 1
+    try:
+        tokens = shlex_split("".join(live))
+    except ValueError:
+        tokens = "".join(live).split()
+
+    # '{' and process substitution also start a fresh command position
+    # (`f() { $c; }`, `diff <($c) x`), wherever they appear.
+    control = SHELL_CONTROL_TOKENS | {";;", ";&", ";;&", "{", "<(", ">("}
+    expect_command = True
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token in control:
+            expect_command = True
+            index += 1
+            continue
+        if token == "((":
+            # Arithmetic: variables there are values, not executables.
+            while index < len(tokens) and not tokens[index].startswith("))"):
+                index += 1
+            index += 1
+            expect_command = False
+            continue
+        if token in REDIRECTION_TOKENS or token in HEREDOC_TOKENS:
+            index += 2
+            continue
+        if token.isdigit() and index + 1 < len(tokens) and tokens[index + 1] in REDIRECTION_TOKENS:
+            index += 1
+            continue
+        if not expect_command:
+            index += 1
+            continue
+        if is_env_assignment_token(token) or token in COMMAND_POSITION_KEYWORDS:
+            index += 1
+            continue
+        if token == "time":
+            index += 1
+            if index < len(tokens) and tokens[index] in {"-p", "--"}:
+                index += 1
+            continue
+        if BARE_VARIABLE_RE.search(token):
+            return True
+        name = PurePosixPath(token.replace("\\", "/")).name.lower()
+        if name in COMMAND_WRAPPER_OPTIONS_WITH_ARGUMENT:
+            wrapped = _wrapped_command_index(tokens, index, name, control)
+            if wrapped is None:
+                expect_command = False
+                index += 1
+            else:
+                # Re-scan the wrapped word as the command it is; this also
+                # covers nested wrappers (`env nohup $c`).
+                index = wrapped
+            continue
+        expect_command = False
+        index += 1
+    return False
+
+
+def _wrapped_command_index(
+    tokens: list[str], wrapper_index: int, name: str, control: set[str]
+) -> int | None:
+    """Index of the command a wrapper runs, or None if it runs none."""
+
+    options_with_argument = COMMAND_WRAPPER_OPTIONS_WITH_ARGUMENT[name]
+    index = wrapper_index + 1
+    while index < len(tokens):
+        token = tokens[index]
+        if token in control:
+            return None
+        if token in REDIRECTION_TOKENS or token in HEREDOC_TOKENS:
+            index += 2
+            continue
+        if is_env_assignment_token(token):
+            index += 1
+            continue
+        if name == "command" and token.startswith("-") and ("v" in token or "V" in token):
+            return None  # `command -v` only looks a name up.
+        if token in options_with_argument:
+            index += 2
+            continue
+        if token.startswith("-") and token != "-":
+            index += 1
+            continue
+        if name == "timeout" and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?[smhd]?", token):
+            index += 1
+            continue
+        return index
+    return None
 
 
 def command_executables(tokens: list[str]) -> list[str]:
