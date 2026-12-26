@@ -4041,6 +4041,11 @@ class Runtime:
     def _run_git_bytes(
         self, cmd: list[str], *, timeout: int | None = None, env: dict[str, str] | None = None
     ) -> subprocess.CompletedProcess[bytes]:
+        # The git helper tools are read-only: a workspace .git/config must
+        # not be able to make them execute an fsmonitor command. Diff
+        # drivers are disabled at the diff/show/blame call sites, which
+        # have dedicated flags for them.
+        cmd = [cmd[0], "-c", "core.fsmonitor=false", *cmd[1:]]
         return subprocess.run(
             cmd,
             text=False,
@@ -4673,6 +4678,8 @@ class Runtime:
                     str(self.workspace.root),
                     "diff",
                     "--no-index",
+                    "--no-ext-diff",
+                    "--no-textconv",
                     f"--unified={context}",
                     "--",
                     os.devnull,
@@ -4694,7 +4701,15 @@ class Runtime:
     def _run_git_diff(
         self, git: str, context: int, path_filters: list[str], *, cached: bool, env: dict[str, str] | None = None
     ) -> bytes:
-        cmd = [git, "-C", str(self.workspace.root), "diff", f"--unified={context}"]
+        cmd = [
+            git,
+            "-C",
+            str(self.workspace.root),
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            f"--unified={context}",
+        ]
         if cached:
             cmd.append("--cached")
         if path_filters:
@@ -4825,6 +4840,7 @@ class Runtime:
             str(self.workspace.root),
             "show",
             "--no-ext-diff",
+            "--no-textconv",
             "--format=fuller",
             f"--unified={context}",
         ]
@@ -4876,6 +4892,7 @@ class Runtime:
             "-C",
             str(self.workspace.root),
             "blame",
+            "--no-textconv",
             "--line-porcelain",
             "-L",
             f"{start_line},{final_line}",
