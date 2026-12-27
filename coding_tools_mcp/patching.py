@@ -126,13 +126,18 @@ class FileBaseline:
             return cls(data=None, mode=None, digest=None)
         if path.is_dir():
             raise ToolFailure("PATCH_FAILED", "Cannot patch a directory.", category="validation")
+        if not stat.S_ISREG(path.stat().st_mode):
+            # Reading a FIFO with no writer would block forever.
+            raise ToolFailure(
+                "PATCH_FAILED", "Cannot patch a non-regular file.", category="validation"
+            )
         data = path.read_bytes()
         return cls(data=data, mode=stat.S_IMODE(path.stat().st_mode), digest=hashlib.sha256(data).hexdigest())
 
     def matches(self, path: Path) -> bool:
         if self.data is None:
             return not path.exists()
-        if not path.exists() or path.is_dir():
+        if not path.exists() or not path.is_file():
             return False
         current = path.read_bytes()
         return self.digest == hashlib.sha256(current).hexdigest() and self.mode == stat.S_IMODE(path.stat().st_mode)

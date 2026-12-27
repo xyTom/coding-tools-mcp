@@ -2056,6 +2056,24 @@ class Runtime:
     def resolve_for_write(self, raw_path: str) -> ResolvedPath:
         return self.workspace.resolve_for_write(raw_path)
 
+    @staticmethod
+    def _require_regular_file(resolved: ResolvedPath) -> None:
+        """Refuse FIFOs, sockets and devices before anything opens them.
+
+        Opening a FIFO with no writer blocks forever, and these tools have
+        no timeout to rescue a serial stdio dispatch loop, so a named pipe
+        in the workspace would hang the whole server. Their contracts are
+        regular-file contracts (bounded ranges, revisions, image bytes).
+        """
+        if resolved.path.is_dir():
+            raise ToolFailure("IS_DIRECTORY", "Path is a directory.", category="validation")
+        if not stat.S_ISREG(resolved.path.stat().st_mode):
+            raise ToolFailure(
+                "NOT_A_REGULAR_FILE",
+                "Path is not a regular file; refusing to open it.",
+                category="validation",
+            )
+
     def git_path_filter(self, raw_path: str) -> str:
         if raw_path == ".":
             return "."
@@ -2654,8 +2672,7 @@ class Runtime:
         """Read a bounded UTF-8 line range with its file revision and continuation metadata."""
         requested_path = str(args.get("path", ""))
         resolved = self.resolve_existing(requested_path)
-        if resolved.path.is_dir():
-            raise ToolFailure("IS_DIRECTORY", "Path is a directory.", category="validation")
+        self._require_regular_file(resolved)
         max_bytes = int(args.get("max_bytes", 131072))
         start_line = int(args.get("start_line", 1))
         end_line = args.get("end_line")
@@ -2856,6 +2873,10 @@ class Runtime:
             for path, rel in candidates:
                 if path.is_symlink() and not self.workspace.is_safe_existing_path(path):
                     continue
+                # fd lists regular files and symlinks only; match it rather
+                # than reporting FIFOs/sockets as files on this engine.
+                if not path.is_symlink() and not path.is_file():
+                    continue
                 if self.workspace.is_ignored_path(
                     path,
                     include_hidden=include_hidden,
@@ -2982,6 +3003,8 @@ class Runtime:
         if not query:
             raise ToolFailure("INVALID_ARGUMENT", "query is required.", category="validation")
         resolved = self.resolve_existing(str(args.get("path", ".")))
+        if not resolved.path.is_dir():
+            self._require_regular_file(resolved)
         regex = bool(args.get("regex", False))
         case_sensitive = bool(args.get("case_sensitive", False))
         include_globs = [str(item) for item in args.get("include_globs", [])]
@@ -3019,7 +3042,9 @@ class Runtime:
             # candidates instead of once per walked file.
             candidates = []
             for path in batch:
-                if path.is_dir():
+                if path.is_dir() or not path.is_file():
+                    # A FIFO/socket in the tree is not searchable text;
+                    # opening it could block with no writer on the other end.
                     continue
                 if path.is_symlink() and not self.workspace.is_safe_existing_path(path):
                     continue
@@ -4715,7 +4740,7 @@ class Runtime:
             if selected and rel not in selected:
                 continue
             current_path = self.workspace.resolve_for_write(rel).path
-            after = read_text_preserve_newlines(current_path) if current_path.exists() and not current_path.is_dir() else None
+            after = read_text_preserve_newlines(current_path) if current_path.is_file() else None
             if before == after:
                 continue
             before_lines = [] if before is None else before.splitlines(keepends=True)
@@ -4853,8 +4878,7 @@ class Runtime:
         git_env = self._git_env()
         requested_path = str(args.get("path", ""))
         resolved = self.resolve_existing(requested_path)
-        if resolved.path.is_dir():
-            raise ToolFailure("IS_DIRECTORY", "Path is a directory.", category="validation")
+        self._require_regular_file(resolved)
         if not self._is_git_repo(self.workspace.root, env=git_env):
             return {"is_repo": False, "path": resolved.display, "lines": [], "truncated": False, "warnings": []}
         ref_arg = args.get("rev")
@@ -4948,6 +4972,7 @@ class Runtime:
 
     def view_image(self, args: dict[str, Any]) -> dict[str, Any]:
         resolved = self.resolve_existing(str(args.get("path", "")))
+        self._require_regular_file(resolved)
         max_bytes = int(args.get("max_bytes", 5_242_880))
         max_width = int(args.get("max_width", IMAGE_RESIZE_MAX_DIMENSION))
         max_height = int(args.get("max_height", IMAGE_RESIZE_MAX_DIMENSION))
