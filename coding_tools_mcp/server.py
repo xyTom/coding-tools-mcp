@@ -1093,6 +1093,51 @@ def file_entry(path: Path, rel: str, path_stat: os.stat_result) -> dict[str, Any
     }
 
 
+# Every boundary str.splitlines() splits on: \n, \r, \r\n, \v, \f,
+# \x1c-\x1e, \x85, \u2028 and \u2029. Text-mode iteration only splits on
+# \n, \r and \r\n, so it cannot stand in for splitlines().
+_SPLITLINES_BOUNDARY = re.compile(r"\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
+
+
+def _iter_splitlines(handle: Any, chunk_size: int = 65536) -> Iterator[str]:
+    """Yield exactly ``handle.read().splitlines()``, reading in chunks.
+
+    The handle must be opened with ``newline=""`` so no boundary is
+    translated away before it is seen. Only the current line is held in
+    memory. A ``\\r`` at the end of a chunk is held back until the next
+    chunk shows whether it was half of a ``\\r\\n``.
+    """
+    pieces: list[str] = []
+    pending_cr = False
+    while True:
+        chunk = handle.read(chunk_size)
+        if not chunk:
+            break
+        start = 0
+        if pending_cr:
+            pending_cr = False
+            if chunk.startswith("\n"):
+                start = 1
+            yield "".join(pieces)
+            pieces = []
+        pos = start
+        for boundary in _SPLITLINES_BOUNDARY.finditer(chunk, start):
+            pieces.append(chunk[pos : boundary.start()])
+            pos = boundary.end()
+            if boundary.group() == "\r" and pos == len(chunk):
+                pending_cr = True
+                break
+            yield "".join(pieces)
+            pieces = []
+        if pos < len(chunk):
+            pieces.append(chunk[pos:])
+    # A trailing boundary adds no final empty line, but a file ending in
+    # a held-back \r still has the line before it; an unterminated final
+    # line sits in pieces. Both are the same yield.
+    if pending_cr or pieces:
+        yield "".join(pieces)
+
+
 def search_match_item(
     rel: str,
     line_number: int,
@@ -3033,33 +3078,52 @@ class Runtime:
             for path, rel in candidates:
                 if self.workspace.is_ignored_path(path, git_ignored=ignored):
                     continue
+                # Stream line by line: this fallback is the engine the
+                # Docker image ships (no rg), and read_bytes() on one huge
+                # log in the workspace OOMs the server. Per-file results
+                # are only committed at EOF, so a binary or non-UTF-8 file
+                # is still skipped entirely, matches and all. Lines are
+                # split exactly as str.splitlines() split them before
+                # (including \v, \f, \x85, \u2028 and friends), which
+                # text-mode iteration would not do.
+                file_matches: list[dict[str, Any]] = []
+                file_total = 0
+                window: deque[tuple[str, dict[str, Any] | None]] = deque(
+                    maxlen=max(0, context_lines)
+                )
                 try:
-                    data = path.read_bytes()
-                except OSError:
-                    continue
-                if b"\x00" in data[:4096]:
-                    continue
-                try:
-                    lines = data.decode("utf-8").splitlines()
-                except UnicodeDecodeError:
-                    continue
-                for index, line in enumerate(lines):
-                    if compiled:
-                        found = compiled.search(line)
-                        if not found:
+                    with path.open("rb") as handle:
+                        if b"\x00" in handle.read(4096):
                             continue
-                        column = found.start() + 1
-                    else:
-                        literal_index = find_literal(line, needle, case_sensitive)
-                        if literal_index < 0:
-                            continue
-                        column = literal_index + 1
-                    total += 1
-                    if len(matches) >= max_results:
-                        continue
-                    before = lines[max(0, index - context_lines) : index]
-                    after = lines[index + 1 : index + 1 + context_lines]
-                    matches.append(search_match_item(rel, index + 1, column, line, before, after, max_preview_bytes))
+                    with path.open(
+                        "r", encoding="utf-8", errors="strict", newline=""
+                    ) as handle:
+                        for index, line in enumerate(_iter_splitlines(handle)):
+                            if compiled:
+                                found = compiled.search(line)
+                                column = found.start() + 1 if found else 0
+                            else:
+                                literal_index = find_literal(line, needle, case_sensitive)
+                                column = literal_index + 1 if literal_index >= 0 else 0
+                            hit = None
+                            if column:
+                                file_total += 1
+                                if len(matches) + len(file_matches) < max_results:
+                                    before = [value for value, _ in window]
+                                    hit = search_match_item(
+                                        rel, index + 1, column, line, before, [],
+                                        max_preview_bytes,
+                                    )
+                                    file_matches.append(hit)
+                            if context_lines > 0:
+                                for _, prior in window:
+                                    if prior is not None:
+                                        prior["after"].append(line)
+                                window.append((line, hit))
+                except (OSError, UnicodeDecodeError):
+                    continue
+                matches.extend(file_matches)
+                total += file_total
         return {
             "query": query,
             "matches": matches,
