@@ -40,7 +40,11 @@ def truncate_text_head(text: str, *, max_lines: int = DEFAULT_MAX_LINES, max_byt
     if max_bytes <= 0:
         max_bytes = 1
     total_bytes = len(text.encode("utf-8"))
-    lines = text.split("\n")
+    # A trailing newline ends the last line instead of starting another, so
+    # "a\nb\n" is two lines and fits a two-line limit whole.
+    lines = text.split("\n")[:-1] if text.endswith("\n") else text.split("\n")
+    if not text:
+        lines = []
     total_lines = len(lines)
     if total_lines <= max_lines and total_bytes <= max_bytes:
         return TextTruncation(text, False, None, total_lines, total_bytes, total_lines, total_bytes, False, False, max_lines, max_bytes)
@@ -56,7 +60,7 @@ def truncate_text_head(text: str, *, max_lines: int = DEFAULT_MAX_LINES, max_byt
             total_bytes,
             1 if prefix else 0,
             len(prefix.encode("utf-8")),
-            False,
+            True,
             True,
             max_lines,
             max_bytes,
@@ -97,12 +101,14 @@ def truncate_text_tail(text: str, *, max_lines: int = DEFAULT_MAX_LINES, max_byt
     if max_bytes <= 0:
         max_bytes = 1
     total_bytes = len(text.encode("utf-8"))
-    lines = text.split("\n")
+    lines = text.split("\n")[:-1] if text.endswith("\n") else text.split("\n")
+    if not text:
+        lines = []
     total_lines = len(lines)
     if total_lines <= max_lines and total_bytes <= max_bytes:
         return TextTruncation(text, False, None, total_lines, total_bytes, total_lines, total_bytes, False, False, max_lines, max_bytes)
 
-    candidate_lines = lines[:-1] if lines and lines[-1] == "" else lines
+    candidate_lines = lines
     output: list[str] = []
     output_bytes = 0
     truncated_by = "lines"

@@ -207,8 +207,18 @@ NETWORK_RE = re.compile(
     re.I,
 )
 SHELL_EXPANSION_RE = re.compile(r"(`|\$\(|\$\{)")
+# A destructive program can follow a shell separator with no space
+# ("ls;rm -rf x", "ls&&sudo …"), be named by path ("/bin/rm -rf x"), and
+# take its recursive/force flags separately or in long form
+# ("rm -r -f x", "rm --recursive --force x"); all of those run the same
+# command as the spaced short form.
 DESTRUCTIVE_RE = re.compile(
-    r"(^|\s)(sudo|su|chmod\s+-R|chown\s+-R|mkfs|mount|umount|find\b[^;&|]*\s-delete\b|git\b[^;&|]*\breset\s+--hard\b|git\b[^;&|]*\bclean\s+-[^\s]*[fx][^\s]*|rm\s+-[^\s]*r[^\s]*f|rm\s+-[^\s]*f[^\s]*r)\b",
+    r"(^|[\s;&|(){}])(?:[^\s;&|]*/)?(sudo|su|chmod\s+(?:-R|--recursive)|chown\s+(?:-R|--recursive)"
+    r"|mkfs|mount|umount|find\b[^;&|]*\s-delete\b|git\b[^;&|]*\breset\s+--hard\b"
+    r"|git\b[^;&|]*\bclean\s+(?:-[^\s]*[fx][^\s]*|--force\b)"
+    r"|rm\s+-[^\s]*r[^\s]*f|rm\s+-[^\s]*f[^\s]*r"
+    r"|rm\s+-[^\s]*r[^\s]*\s+-[^\s]*f|rm\s+-[^\s]*f[^\s]*\s+-[^\s]*r"
+    r"|rm\s+--recursive\b[^;&|]*--force\b|rm\s+--force\b[^;&|]*--recursive\b)\b",
     re.I,
 )
 MAX_HTTP_REQUEST_BYTES = 1_048_576
