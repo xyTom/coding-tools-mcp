@@ -207,8 +207,22 @@ NETWORK_RE = re.compile(
     re.I,
 )
 SHELL_EXPANSION_RE = re.compile(r"(`|\$\(|\$\{)")
+# A destructive program can follow a shell separator with no space
+# ("ls;rm -rf x", "ls&&sudo …"), be named by path ("/bin/rm -rf x"), and
+# take its recursive/force flags separately, in long form, or mixed
+# ("rm -r -f x", "rm --recursive --force x", "rm -r --force x",
+# "rm --recursive -f x"); a short cluster may also carry further flags
+# after the recursive/force letters ("rm -rfv x", "chmod -Rv x"). All of
+# those run the same command as the spaced short form.
 DESTRUCTIVE_RE = re.compile(
-    r"(^|\s)(sudo|su|chmod\s+-R|chown\s+-R|mkfs|mount|umount|find\b[^;&|]*\s-delete\b|git\b[^;&|]*\breset\s+--hard\b|git\b[^;&|]*\bclean\s+-[^\s]*[fx][^\s]*|rm\s+-[^\s]*r[^\s]*f|rm\s+-[^\s]*f[^\s]*r)\b",
+    r"(^|[\s;&|(){}])(?:[^\s;&|]*/)?(sudo|su|chmod\s+(?:-[a-z]*R[a-z]*|--recursive\b)|chown\s+(?:-[a-z]*R[a-z]*|--recursive\b)"
+    r"|mkfs|mount|umount|find\b[^;&|]*\s-delete\b|git\b[^;&|]*\breset\s+--hard\b"
+    r"|git\b[^;&|]*\bclean\s+(?:-[^\s]*[fx][^\s]*|--force\b)"
+    r"|rm\s+-[a-z]*r[a-z]*f[a-z]*|rm\s+-[a-z]*f[a-z]*r[a-z]*"
+    r"|rm\s+-[a-z]*r[a-z]*\s+(?:-[a-z]*f[a-z]*|--force\b)"
+    r"|rm\s+-[a-z]*f[a-z]*\s+(?:-[a-z]*r[a-z]*|--recursive\b)"
+    r"|rm\s+--recursive\b\s+-[a-z]*f[a-z]*|rm\s+--force\b\s+-[a-z]*r[a-z]*"
+    r"|rm\s+--recursive\b[^;&|]*--force\b|rm\s+--force\b[^;&|]*--recursive\b)\b",
     re.I,
 )
 MAX_HTTP_REQUEST_BYTES = 1_048_576
