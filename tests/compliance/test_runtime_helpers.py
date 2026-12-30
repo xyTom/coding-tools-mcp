@@ -667,8 +667,10 @@ class RuntimeHelperTests(unittest.TestCase):
             self.assertEqual(trusted.runtime_dir.parent.parent, runtime_parent_root())
             with self.assertRaises(ToolFailure):
                 trusted._check_command_policy("git reset --hard", {})
-            # Destructive programs behind a separator, a path, or separate
-            # and long flags run the same command as the spaced short form.
+            # Destructive programs behind a separator, a path, or separate,
+            # long, or mixed short/long flags run the same command as the
+            # spaced short form; a short cluster may carry further flags
+            # after the recursive/force letters.
             for command in (
                 "ls;rm -rf src",
                 "ls&&sudo ls",
@@ -676,11 +678,26 @@ class RuntimeHelperTests(unittest.TestCase):
                 "rm -r -f src",
                 "rm -f -r src",
                 "rm --recursive --force src",
+                "rm -r --force src",
+                "rm --recursive -f src",
+                "rm -f --recursive src",
+                "rm --force -r src",
+                "rm -rv --force src",
+                "rm --force -rv src",
+                "rm -rfv src",
+                "rm -r -fv src",
+                "chmod -Rv src",
                 "git clean --force",
             ):
                 with self.subTest(command=command):
                     with self.assertRaises(ToolFailure):
                         trusted._check_command_policy(command, {})
+            # A single recursive or force flag alone is not the destructive
+            # combination, and a long flag merely containing those letters
+            # is not a short cluster.
+            trusted._check_command_policy("rm -r src", {})
+            trusted._check_command_policy("rm --force src", {})
+            trusted._check_command_policy("chmod --verbose src", {})
 
             dangerous = Runtime(workspace, permission_mode="dangerous")
             dangerous._check_command_policy("cat /etc/passwd", {})
