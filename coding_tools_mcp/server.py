@@ -203,12 +203,34 @@ POSIX_CORE_ENV_NAMES = {"PATH", "LANG", "LC_ALL", "TERM"}
 GIT_ENV_NAMES = {"GIT_CONFIG_GLOBAL"}
 WINDOWS_CORE_ENV_NAMES = {"PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "WINDIR"}
 NETWORK_RE = re.compile(
-    r"(https?://|urllib\.request|urllib3|requests\.|http\.client|\bHTTPConnection\b|\bHTTPSConnection\b|socket\.|aiohttp|httpx|\bcurl\b|\bwget\b|\bnc\b|\bnetcat\b|\bssh\b|\bscp\b|\bftp\b)",
+    r"(https?://|urllib\.request|urllib3|requests\.|http\.client|\bHTTPConnection\b|\bHTTPSConnection\b|socket\.|aiohttp|httpx"
+    r"|\b(?:curl|wget|nc|netcat|ncat|socat|ssh|scp|ftp|sftp|telnet|ping|ping6|dig|nslookup|traceroute|aria2c|rsync|rclone)\b"
+    r"|\bopenssl\s+s_client\b"
+    # Remote git operations reach the network without naming a URL or a
+    # network tool: `git fetch`, `git clone git@github.com:...`.
+    r"|\bgit\s+(?:-C\s+\S+\s+|-c\s+\S+\s+|--\S+\s+)*(?:clone|fetch|pull|push|ls-remote)\b"
+    # Package installs download code the same way.
+    r"|\b(?:pip3?|pipx)\s+install\b"
+    r"|\b(?:npm|pnpm|yarn|bun)\s+(?:install|add|ci|dlx)\b"
+    r"|\buv\s+(?:sync|add|pip\s+install|tool\s+install)\b"
+    r"|\bcargo\s+(?:fetch|install|add)\b"
+    r"|\bgo\s+(?:mod\s+download|install|get)\b"
+    r"|\bapt(?:-get)?\s+(?:update|install)\b"
+    r"|\bbrew\s+(?:install|update|upgrade)\b)",
     re.I,
 )
 SHELL_EXPANSION_RE = re.compile(r"(`|\$\(|\$\{)")
 DESTRUCTIVE_RE = re.compile(
-    r"(^|\s)(sudo|su|chmod\s+-R|chown\s+-R|mkfs|mount|umount|find\b[^;&|]*\s-delete\b|git\b[^;&|]*\breset\s+--hard\b|git\b[^;&|]*\bclean\s+-[^\s]*[fx][^\s]*|rm\s+-[^\s]*r[^\s]*f|rm\s+-[^\s]*f[^\s]*r)\b",
+    r"(^|\s)(sudo|su|chmod\s+-R|chown\s+-R|mkfs|mount|umount|find\b[^;&|]*\s-delete\b"
+    r"|git\b[^;&|]*\breset\s+--hard\b|git\b[^;&|]*\bclean\s+-[^\s]*[fx][^\s]*"
+    # Git forms that discard worktree changes or stashed work. Unstaging
+    # alone (`git restore --staged <path>`) discards nothing and stays allowed.
+    r"|git\s+(?:-C\s+\S+\s+|-c\s+\S+\s+)*restore\s+(?!--staged\b)[^\s]*[\w.]"
+    r"|git\s+(?:-C\s+\S+\s+|-c\s+\S+\s+)*restore\b[^;&|]*--worktree\b"
+    r"|git\s+(?:-C\s+\S+\s+|-c\s+\S+\s+)*checkout\b[^;&|]*\s--\s[^\s]*[\w.]"
+    r"|git\s+(?:-C\s+\S+\s+|-c\s+\S+\s+)*(?:checkout|switch)\s+(?:-f|--force|--discard-changes)\b"
+    r"|git\s+(?:-C\s+\S+\s+|-c\s+\S+\s+)*stash\s+(?:drop|clear)\b"
+    r"|rm\s+-[^\s]*r[^\s]*f|rm\s+-[^\s]*f[^\s]*r)(?![\w-])",
     re.I,
 )
 MAX_HTTP_REQUEST_BYTES = 1_048_576

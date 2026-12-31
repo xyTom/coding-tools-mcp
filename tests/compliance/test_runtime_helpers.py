@@ -471,6 +471,69 @@ class RuntimeHelperTests(unittest.TestCase):
             with self.assertRaises(ToolFailure):
                 runtime._check_command_policy("echo hi >/dev/not-a-standard-device", {})
 
+    def test_command_policy_gates_remote_git_and_package_installs(self) -> None:
+        with TemporaryDirectory() as tmp:
+            runtime = Runtime(Path(tmp))
+            for command in (
+                "git fetch origin",
+                "git -C repo pull",
+                "git push origin main",
+                "git clone git@github.com:example/repo.git",
+                "pip install requests",
+                "npm install lodash",
+                "pnpm add lodash",
+                "uv sync",
+                "cargo fetch",
+                "go mod download",
+                "ping example.com",
+                "dig example.com",
+                "telnet example.com 80",
+            ):
+                with self.subTest(command=command):
+                    with self.assertRaises(ToolFailure) as cm:
+                        runtime._check_command_policy(command, {})
+                    self.assertEqual(cm.exception.details.get("permission"), "network")
+            for command in (
+                "git status",
+                "git commit -m push",
+                "npm test",
+                "pip list",
+                "cargo build",
+                "echo git fetch",
+                "grep -r 'pip install' src",
+            ):
+                with self.subTest(command=command):
+                    runtime._check_command_policy(command, {})
+
+    def test_command_policy_gates_git_worktree_discards(self) -> None:
+        with TemporaryDirectory() as tmp:
+            runtime = Runtime(Path(tmp))
+            for command in (
+                "git restore notes.md",
+                "git restore .",
+                "git restore --staged --worktree notes.md",
+                "git checkout -- notes.md",
+                "git checkout HEAD -- notes.md",
+                "git checkout -f main",
+                "git switch --discard-changes main",
+                "git stash drop",
+                "git stash clear",
+            ):
+                with self.subTest(command=command):
+                    with self.assertRaises(ToolFailure) as cm:
+                        runtime._check_command_policy(command, {})
+                    self.assertEqual(
+                        cm.exception.details.get("permission"), "destructive_command"
+                    )
+            for command in (
+                "git checkout -b draft",
+                "git checkout main",
+                "git restore --staged notes.md",
+                "git stash list",
+            ):
+                with self.subTest(command=command):
+                    runtime._check_command_policy(command, {})
+
     def test_allow_network_only_opens_network_gate(self) -> None:
         with TemporaryDirectory() as tmp:
             runtime = Runtime(Path(tmp), allow_network=True)
