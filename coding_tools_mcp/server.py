@@ -1046,6 +1046,31 @@ def normalize_rel_display(path: Path, root: Path) -> str:
     return "." if text == "" else text
 
 
+def _fnmatch_segment(name: str, token: str) -> bool:
+    """Match one path segment, with globset's character-class negation.
+
+    ripgrep and fd (both globset) negate a class with ``[^...]`` as well
+    as ``[!...]``; ``fnmatch`` only knows ``!`` and reads ``[^a]`` as the
+    set {^, a}, so rewrite a leading ``^`` in each class before matching.
+    """
+    if "[^" in token:
+        chars = list(token)
+        index = 0
+        while index < len(chars):
+            if chars[index] == "[" and index + 1 < len(chars) and chars[index + 1] == "^":
+                chars[index + 1] = "!"
+                index += 2
+                # Skip the class body (a "]" right after the negation is a
+                # literal member) so a "[^" inside it stays literal.
+                if index < len(chars) and chars[index] == "]":
+                    index += 1
+                while index < len(chars) and chars[index] != "]":
+                    index += 1
+            index += 1
+        token = "".join(chars)
+    return fnmatch.fnmatchcase(name, token)
+
+
 def _matches_globstar_segments(rel: str, pattern: str) -> bool:
     """Allow `**/` to consume zero or more path segments without expanding patterns.
 
@@ -1054,8 +1079,6 @@ def _matches_globstar_segments(rel: str, pattern: str) -> bool:
     """
     path_parts = rel.split("/")
     pattern_parts = pattern.split("/")
-    if "**" not in pattern_parts[:-1]:
-        return False
     reachable = {0}
     for index, token in enumerate(pattern_parts):
         if token == "**":
@@ -1068,7 +1091,7 @@ def _matches_globstar_segments(rel: str, pattern: str) -> bool:
             reachable = {
                 position + 1
                 for position in reachable
-                if position < len(path_parts) and fnmatch.fnmatch(path_parts[position], token)
+                if position < len(path_parts) and _fnmatch_segment(path_parts[position], token)
             }
         if not reachable:
             return False
@@ -1076,12 +1099,64 @@ def _matches_globstar_segments(rel: str, pattern: str) -> bool:
 
 
 def matches_any_glob(rel: str, patterns: list[str]) -> bool:
-    return any(
-        fnmatch.fnmatch(rel, pattern)
-        or PurePosixPath(rel).match(pattern)
-        or _matches_globstar_segments(rel, pattern)
-        for pattern in patterns
-    )
+    """Match a workspace-relative path against glob patterns, gitignore-style.
+
+    A pattern without ``/`` matches the file name at any depth. A pattern
+    with ``/`` is anchored to the workspace root (a leading ``/`` is that
+    anchor spelled out), ``**/`` consumes zero or more directories, a
+    trailing ``/**`` matches descendants only, and ``*``/``?`` never cross
+    ``/``. This is the rule ripgrep already applies from the workspace
+    root, so the Python fallback and the fd post-filter agree with it
+    instead of ``fnmatch`` (whose ``*`` crosses ``/``) or
+    ``PurePosixPath.match`` (which matches relative patterns from the
+    right) silently widening ``src/*.py`` to ``pkg/src/deep/d.py``.
+    """
+
+    for pattern in patterns:
+        if pattern.startswith("/"):
+            # The leading "/" anchors even a single segment: "/*.py" is
+            # the workspace root only, as with rg, not any depth.
+            if _matches_globstar_segments(rel, pattern[1:]):
+                return True
+        elif "/" not in pattern:
+            if _fnmatch_segment(rel.rsplit("/", 1)[-1], pattern):
+                return True
+        elif _matches_globstar_segments(rel, pattern):
+            return True
+    return False
+
+
+def _rg_glob(pattern: str) -> str:
+    """Spell a user pattern for rg's ``--glob``.
+
+    A leading ``!`` is rg's negation and a leading ``#`` a comment (both
+    silently change the pattern's meaning); in the fallback and fd they
+    are literal file-name characters, so escape them for rg. Negation is
+    what ``exclude_globs`` is for.
+    """
+    return f"\\{pattern}" if pattern[:1] in {"!", "#"} else pattern
+
+
+def matches_any_exclude_glob(rel: str, patterns: list[str]) -> bool:
+    """Exclude-side matching: a pattern that matches a directory excludes
+    its whole subtree, which is how rg applies ``--glob '!pattern'``
+    (``src``, ``deep/`` and ``src/*`` all drop everything under the
+    matched directory). A trailing ``/`` makes the pattern directory-only,
+    so ``src/*.py/`` does not drop the file ``src/m.py`` itself. This is
+    the rule the Python fallback and the fd post-filter apply so they
+    agree with rg; include patterns stay file-only (``matches_any_glob``).
+    """
+    parts = rel.split("/")
+    ancestors = ["/".join(parts[:index]) for index in range(1, len(parts))]
+    for pattern in patterns:
+        if pattern.endswith("/"):
+            if any(matches_any_glob(ancestor, [pattern.rstrip("/")]) for ancestor in ancestors):
+                return True
+        elif matches_any_glob(rel, [pattern]) or any(
+            matches_any_glob(ancestor, [pattern]) for ancestor in ancestors
+        ):
+            return True
+    return False
 
 
 def file_entry(path: Path, rel: str, path_stat: os.stat_result) -> dict[str, Any]:
@@ -2850,7 +2925,7 @@ class Runtime:
             candidates = [
                 (path, rel)
                 for path, rel in ((path, normalize_rel_display(path, self.workspace.root)) for path in batch)
-                if matches_any_glob(rel, patterns) and not matches_any_glob(rel, exclude_patterns)
+                if matches_any_glob(rel, patterns) and not matches_any_exclude_glob(rel, exclude_patterns)
             ]
             ignored = set() if include_ignored else self.workspace.git_ignored_paths([rel for _, rel in candidates])
             for path, rel in candidates:
@@ -2910,8 +2985,10 @@ class Runtime:
         else:
             for name in sorted(DEFAULT_EXCLUDED_NAMES):
                 args_base.extend(["--exclude", name])
-        for pattern in exclude_patterns:
-            args_base.extend(["--exclude", pattern])
+        # Exclude patterns are applied by the matches_any_exclude_glob post-filter
+        # below, not by fd: fd matches them against the search root, so
+        # "src/*.py" would also drop "pkg/src/m.py" that the anchored rule
+        # (and ripgrep) keeps.
 
         paths: dict[str, Path] = {}
         for pattern in patterns:
@@ -2919,8 +2996,12 @@ class Runtime:
             args = list(args_base)
             if "/" in pattern:
                 args.append("--full-path")
-                if not pattern.startswith("/") and not pattern.startswith("**/") and pattern != "**":
-                    effective = f"**/{pattern}"
+                # Candidate generation only: the anchored post-filter below
+                # decides. A leading "/" is the workspace-root anchor, which
+                # fd's absolute-path matching cannot spell, so drop it here.
+                effective = pattern[1:] if pattern.startswith("/") else pattern
+                if not effective.startswith("**/") and effective != "**":
+                    effective = f"**/{effective}"
             args.extend(["--", effective, "."])
             try:
                 completed = subprocess.run(
@@ -2945,7 +3026,9 @@ class Runtime:
                 if path.is_symlink() and not self.workspace.is_safe_existing_path(path):
                     continue
                 rel = normalize_rel_display(path, self.workspace.root)
-                if matches_any_glob(rel, exclude_patterns):
+                if not matches_any_glob(rel, patterns):
+                    continue
+                if matches_any_exclude_glob(rel, exclude_patterns):
                     continue
                 paths[rel] = path
                 if len(paths) >= max_results:
@@ -3026,7 +3109,7 @@ class Runtime:
                 rel = normalize_rel_display(path, self.workspace.root)
                 if include_globs and not matches_any_glob(rel, include_globs):
                     continue
-                if matches_any_glob(rel, exclude_globs):
+                if matches_any_exclude_glob(rel, exclude_globs):
                     continue
                 candidates.append((path, rel))
             ignored = self.workspace.git_ignored_paths([rel for _, rel in candidates])
@@ -3084,6 +3167,31 @@ class Runtime:
         rg = cached_which("rg")
         if not rg:
             return None
+        if resolved.path.is_file():
+            # rg ignores --glob for an explicitly named file, so it would
+            # search a file the include/exclude globs (and the fallback)
+            # reject. Pre-check the one file; if it passes, rg's ignoring
+            # the globs is harmless.
+            rel = normalize_rel_display(resolved.path, self.workspace.root)
+            if (
+                (include_globs and not matches_any_glob(rel, include_globs))
+                or matches_any_exclude_glob(rel, exclude_globs)
+                or self.workspace.is_ignored_path(resolved.path)
+            ):
+                return {
+                    "query": query,
+                    "matches": [],
+                    "total_matches": 0,
+                    "total_matches_exact": True,
+                    "truncated": False,
+                    "engine": "rg",
+                    "warnings": [],
+                }
+        # An empty pattern matches nothing in the fallback, but rg reads
+        # --glob '' as match-everything and --glob '!' as exclude-everything.
+        include_patterns = [pattern for pattern in include_globs if pattern]
+        if include_globs and not include_patterns:
+            return None
         args = [rg, "--json", "--line-number", "--color=never"]
         if context_lines:
             args.extend(["--context", str(context_lines)])
@@ -3092,11 +3200,14 @@ class Runtime:
         if not regex:
             args.append("--fixed-strings")
         for name in sorted(DEFAULT_EXCLUDED_NAMES):
-            args.extend(["--glob", f"!{name}/**"])
-        for pattern in include_globs:
-            args.extend(["--glob", pattern])
+            # Any depth, like the fallback's is_ignored_path: "!name/**"
+            # anchored to the root let pkg/node_modules through.
+            args.extend(["--glob", f"!**/{name}"])
+        for pattern in include_patterns:
+            args.extend(["--glob", _rg_glob(pattern)])
         for pattern in exclude_globs:
-            args.extend(["--glob", f"!{pattern}"])
+            if pattern:
+                args.extend(["--glob", f"!{_rg_glob(pattern)}"])
         search_path = resolved.display if resolved.display != "." else "."
         args.extend(["--", query, search_path])
         try:
