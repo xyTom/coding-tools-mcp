@@ -505,6 +505,24 @@ Annotations: `{"title":"List files","readOnlyHint":true,"destructiveHint":false,
 
 Traversal is iterative and git-ignore checks are batched.
 
+Glob inputs (`patterns`, `glob`, `exclude_patterns`, and `search_text`'s
+`include_globs`/`exclude_globs`) follow one gitignore-style rule on every
+engine (fd, ripgrep, and the Python fallback): a pattern without `/`
+matches the file name at any depth; a pattern with `/` is anchored to the
+workspace root, not to `path` (a leading `/` spells that anchor out);
+`**/` matches zero or more directories and a trailing `/**` matches
+descendants only; `*` and `?` never match `/`. So `src/*.py` is
+`src/m.py` alone — never `src/deep/d.py` or `pkg/src/m.py` — while
+`**/src/*.py` reaches both (so `/*.py` is the root only, and with
+`path: "pkg"` the pattern `src/**/*.py` matches nothing — write
+`pkg/src/**/*.py`). `path` still scopes which subtree is walked
+or searched. Character classes negate with `[!...]` or `[^...]`; a
+leading `!` or `#` is a literal file-name character (negation is what
+the exclude inputs are for), and an empty pattern matches nothing. On
+the exclude side, a pattern that matches a directory excludes its whole
+subtree (`src`, `deep/`, `src/*`), and a trailing `/` makes a pattern
+directory-only (`src/*.py/` does not exclude `src/m.py`).
+
 ### search_text
 
 Inputs: `"query"`, `"path"`, `"regex"`, `"case_sensitive"`, `"include_globs"`, `"glob"`, `"exclude_globs"`, `"context_lines"`, `"max_results"`, `"max_preview_bytes"`.
